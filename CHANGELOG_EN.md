@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 — 2026-12-09
+
+- Significantly accelerate large-file on-demand paging and seeking with single-handle parallel SIMD block scanning, a 16-entry LRU header cache, coarsened checkpoints, and zero-copy UTF-8 page decoding (over 20x faster cold tail seeks on 128 MiB files).
+- Speed up full-file and workspace search with SIMD literal/ASCII matching, incremental line cursors, bounded-memory parallel streaming search (~38 MiB peak RSS even on 2 GiB files), cross-window DFA regex scanning for very long lines, parallel workspace search, and coalesced IPC batches.
+- Accelerate Analyse execution and results UI with dual-tier regex matching, conservative lookbehind prefiltering, parallel rule runs, revision-verified incremental restyling, lazy DTO materialization, async commands, and zero-allocation UTF-8 column and O(1) prefix lookups.
+- Virtualize large search results and workspace file trees with incremental streaming updates, decouple cursor and selection hot paths, optimize Markdown/log-viewer/formatter paths, and reuse persistent SQLite connections for sessions and snapshots.
+
 ## 0.9.0 — 2026-11-28
 
 - Filter Markdown outlines and jump by keyboard. Reading mode supports section folding, heading bookmarks, local link and footnote previews, and persistent highlights and annotations with excerpt export.
