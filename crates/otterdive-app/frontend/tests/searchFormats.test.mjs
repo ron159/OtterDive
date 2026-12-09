@@ -11,7 +11,7 @@ import { SearchParams, TextModelSearch } from "monaco-editor/editor/common/model
 const source = fs.readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 const ast = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
-  "findCurrent", "findOpenDocuments", "setSearchResults", "modelMatches", "matchAllowed",
+  "findCurrent", "findOpenDocuments", "setSearchResults", "modelMatches", "matchAllowed", "wholeWordMatch",
   "activeSearchSelectionRange", "rangeContainsRange", "comparePosition", "isWordChar",
   "getSearchMode", "editorSearchQuery", "translateExtended", "currentSearchPatternError",
   "currentSearchSignature", "selectionSignature", "initialSearchResultIndex", "searchDirection",
@@ -79,6 +79,7 @@ function setup({ text = "", query, mode = "literal", matchCase = false, wholeWor
   }));
   const visits = [];
   const context = vm.createContext({
+    flattenedReports: new WeakMap(),
     monaco: { Range },
     $: input,
     document: { querySelector: () => ({ value: mode }) },

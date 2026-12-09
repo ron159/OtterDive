@@ -1,7 +1,7 @@
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -159,6 +159,9 @@ fn destination_range(raw: &str, mut start: usize) -> Option<(Range<usize>, usize
 }
 
 fn decode_destination(raw: &str) -> String {
+    if !raw.contains(['&', '\\', '<', '>', '\n', '\r', '\0']) {
+        return raw.to_owned();
+    }
     let markdown = format!("[x](<{}>)", raw.replace('>', "\\>"));
     for event in Parser::new(&markdown) {
         if let Event::Start(Tag::Link { dest_url, .. }) = event {
@@ -183,6 +186,7 @@ pub(crate) fn html_reference_spans(
         .unwrap()
     });
     let raw = &text[span.clone()];
+    let mut folded = None;
     let bytes = raw.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -192,7 +196,7 @@ pub(crate) fn html_reference_spans(
             } else {
                 format!("</{tag}")
             };
-            let lower = raw[index..].to_ascii_lowercase();
+            let lower = &folded.get_or_insert_with(|| raw.to_ascii_lowercase())[index..];
             let mut search = 0;
             let mut closed_at = None;
             while let Some(found) = lower[search..].find(&closing) {
@@ -402,7 +406,8 @@ fn build_bundle(request: MarkdownBundleRequest) -> Result<MarkdownBundleResult, 
     if let Some(path) = document {
         known.insert(path, 0usize);
     }
-    let mut names = HashSet::from([files[0].name.to_lowercase()]);
+    let mut names = std::collections::BTreeSet::from([files[0].name.to_lowercase()]);
+    let mut next_suffix = HashMap::new();
     let mut pending = VecDeque::from([0usize]);
     let mut total_bytes = files[0].bytes.len();
     let mut warnings = Vec::new();
@@ -445,8 +450,11 @@ fn build_bundle(request: MarkdownBundleRequest) -> Result<MarkdownBundleResult, 
                         continue;
                     }
                 };
-                let name =
-                    unique_bundle_name(&bundle_name(&path, boundary.as_ref().unwrap())?, &names);
+                let name = unique_bundle_name(
+                    &bundle_name(&path, boundary.as_ref().unwrap())?,
+                    &names,
+                    &mut next_suffix,
+                );
                 names.insert(name.to_lowercase());
                 let is_markdown = path.extension().is_some_and(|extension| {
                     ["md", "markdown", "mdown", "mkd", "mkdn", "mdx"]
@@ -505,11 +513,7 @@ fn build_bundle(request: MarkdownBundleRequest) -> Result<MarkdownBundleResult, 
             };
             replacements.push((reference.range, replacement));
         }
-        let mut rewritten = text;
-        for (range, replacement) in replacements.into_iter().rev() {
-            rewritten.replace_range(range, &replacement);
-        }
-        files[index].bytes = rewritten.into_bytes();
+        files[index].bytes = rewrite_spans(&text, replacements).into_bytes();
     }
     // create_new prevents accidental overwrite even if a file appears during collection.
     let file = OpenOptions::new()
@@ -669,14 +673,34 @@ fn relative_bundle_path(source: &str, target: &str) -> String {
         .join("/")
 }
 
-fn unique_bundle_name(original: &str, names: &HashSet<String>) -> String {
+pub(crate) fn rewrite_spans(text: &str, edits: Vec<(Range<usize>, String)>) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, replacement) in edits {
+        output.push_str(&text[last..range.start]);
+        output.push_str(&replacement);
+        last = range.end;
+    }
+    output.push_str(&text[last..]);
+    output
+}
+
+fn unique_bundle_name(
+    original: &str,
+    names: &std::collections::BTreeSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+) -> String {
     let conflicts = |candidate: &str| {
         let candidate = candidate.to_lowercase();
-        names.iter().any(|known| {
-            *known == candidate
-                || known.starts_with(&format!("{candidate}/"))
-                || candidate.starts_with(&format!("{known}/"))
-        })
+        let directory = format!("{candidate}/");
+        names.contains(&candidate)
+            || candidate
+                .match_indices('/')
+                .any(|(i, _)| names.contains(&candidate[..i]))
+            || names
+                .range(directory.clone()..)
+                .next()
+                .is_some_and(|next| next.starts_with(&directory))
     };
     if !conflicts(original) {
         return original.into();
@@ -691,9 +715,11 @@ fn unique_bundle_name(original: &str, names: &HashSet<String>) -> String {
         .extension()
         .map(|value| format!(".{}", value.to_string_lossy()))
         .unwrap_or_default();
-    for suffix in 2.. {
+    let next = next_suffix.entry(original.to_lowercase()).or_insert(2);
+    for suffix in *next.. {
         let name = format!("{stem}-{suffix}{extension}{tail}");
         if !conflicts(&name) {
+            *next = suffix + 1;
             return name;
         }
     }
@@ -702,14 +728,14 @@ fn unique_bundle_name(original: &str, names: &HashSet<String>) -> String {
 
 fn read_attachment(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|error| error.to_string())?;
-    if !file
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
         return Err("附件不是普通文件".into());
     }
-    let mut bytes = Vec::new();
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return Err("单个附件超过 64 MiB，未收集".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     (&mut file)
         .take(MAX_ATTACHMENT_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -721,7 +747,7 @@ fn read_attachment(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn write_bundle(file: File, files: &[BundleFile]) -> Result<(), String> {
-    let mut writer = zip::ZipWriter::new(file);
+    let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644);
@@ -736,6 +762,8 @@ fn write_bundle(file: File, files: &[BundleFile]) -> Result<(), String> {
     writer
         .finish()
         .map_err(|error| format!("完成 ZIP 失败：{error}"))?
+        .into_inner()
+        .map_err(|error| format!("刷新 ZIP 失败：{error}"))?
         .sync_all()
         .map_err(|error| format!("刷新 ZIP 失败：{error}"))
 }

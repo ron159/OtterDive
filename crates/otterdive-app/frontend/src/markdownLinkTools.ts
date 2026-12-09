@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import * as monaco from "monaco-editor/editor";
 import { normalizeResourcePath, relativeMarkdownResource, resolveMarkdownResource, splitMarkdownLink } from "./markdownPaths";
-import { headingLinkSuggestions, markdownLinkCompletionContext } from "./markdownLinkSuggestions";
+import { headingLinkSuggestions, markdownLinkCompletionContext, plainMarkdownHeadings } from "./markdownLinkSuggestions";
 import type { FileChunk } from "./logViewerState";
 
 type LinkDocument = { path?: string | null; text: string };
@@ -12,6 +12,7 @@ export type MarkdownLinkCompletionOptions = {
   getFiles: () => string[];
   getWorkspaceRoot: () => string | null | undefined;
   renderHtml: RenderHtml;
+  headingOptionsKey?: () => string;
 };
 
 export function comparablePath(path: string) {
@@ -36,6 +37,7 @@ export async function readLinkTarget(path: string): Promise<{ text: string; warn
 }
 
 export function registerMarkdownLinkCompletions(options: MarkdownLinkCompletionOptions): monaco.IDisposable {
+  let cachedHeadings: { text: string; options: string; headings: Array<{ id: string; text: string }> } | undefined;
   const registrations = ["markdown", "mdx"].map(language => monaco.languages.registerCompletionItemProvider(language, {
     triggerCharacters: ["(", "#", "/"],
     async provideCompletionItems(model, position, _context, token) {
@@ -64,9 +66,17 @@ export function registerMarkdownLinkCompletions(options: MarkdownLinkCompletionO
           } catch { return { suggestions: [] }; }
         }
         if (text.length > 1024 * 1024) return { suggestions: [] };
-        const rendered = parseHtml(await options.renderHtml(text));
-        const headings = [...rendered.querySelectorAll<HTMLHeadingElement>("h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]")]
-          .map(heading => ({ id: heading.id, text: heading.textContent ?? "" }));
+        const settings = options.headingOptionsKey?.() ?? "";
+        let headings = cachedHeadings?.text === text && cachedHeadings.options === settings ? cachedHeadings.headings : undefined;
+        if (!headings) {
+          headings = plainMarkdownHeadings(text);
+          if (!headings) {
+            const rendered = parseHtml(await options.renderHtml(text));
+            headings = [...rendered.querySelectorAll<HTMLHeadingElement>("h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]")]
+              .map(heading => ({ id: heading.id, text: heading.textContent ?? "" }));
+          }
+          cachedHeadings = { text, options: settings, headings };
+        }
         suggestions = headingLinkSuggestions(context.value, headings).map(item => ({
           label: item.label, insertText: item.text, detail: item.detail,
           kind: monaco.languages.CompletionItemKind.Reference, range,

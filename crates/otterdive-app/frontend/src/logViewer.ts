@@ -129,10 +129,13 @@ export async function openLogViewer(
       void read(action, action === "follow");
     }, 750);
   }
-  function applyText(text: string, moveToEnd: boolean) {
+  function applyText(text: string, moveToEnd: boolean, appendOnly = false) {
     const guard = ++scrollGuard;
     if (releaseScrollGuard !== undefined) clearTimeout(releaseScrollGuard);
-    if (model.getValue() !== text) model.setValue(text);
+    if (appendOnly) {
+      const line = model.getLineCount(), end = model.getLineMaxColumn(line);
+      model.applyEdits([{ range: new monaco.Range(line, end, line, end), text }]);
+    } else if (model.getValue() !== text) model.setValue(text);
     if (moveToEnd) {
       const line = model.getLineCount();
       editor.setPosition({ lineNumber: line, column: model.getLineMaxColumn(line) });
@@ -155,13 +158,16 @@ export async function openLogViewer(
       const chunk = await invoke<FileChunk>("read_file_chunk", { request });
       if (disposed || requestGeneration !== generation) return;
       const next = retainLogWindow(chunks, chunk, append);
-      const text = next.map((item) => item.text).join("");
-      const changed = model.getValue() !== text;
+      const samePrefix = chunks.length > 0 && next[0] === chunks[0] && !chunk.reset;
+      const noChange = samePrefix && !chunk.text;
+      const appendOnly = samePrefix && next.length === chunks.length + 1 &&
+        !(chunks.at(-1)?.text.endsWith("\r") && chunk.text.startsWith("\n")) &&
+        (model.getEOL() === "\n" ? !chunk.text.includes("\r") : !/(?:^|[^\r])\n|\r(?!\n)/.test(chunk.text));
       chunks = next;
       cursor = chunk;
       error.textContent = chunk.warning ?? "";
       if (chunk.reset) notice.textContent = "文件已被替换、重写或截断，显示窗口已重新读取。";
-      if (changed || !append) applyText(text, following || action === "end");
+      if (!noChange || !append) applyText(appendOnly ? chunk.text : next.map(item => item.text).join(""), following || action === "end", appendOnly);
     } catch (reason) {
       if (!disposed && requestGeneration === generation) {
         error.textContent = `${reason instanceof Error ? reason.message : String(reason)}${following ? "；保持跟随，稍后重试。" : ""}`;

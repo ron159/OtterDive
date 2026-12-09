@@ -22,18 +22,27 @@ export function analyseResults(rows: ResultRow[], step: AnalysisStep): ResultRow
     });
   }
   if (!step.query) throw new Error('请输入筛选内容或正则表达式');
-  const pattern = step.regex || step.action === 'extract'
-    ? new RegExp(step.query, step.matchCase ? 'u' : 'iu') : null;
-  const query = step.matchCase ? step.query : step.query.toLocaleLowerCase();
-  return rows.flatMap(row => {
-    const match = pattern?.exec(row.text);
-    const found = pattern ? Boolean(match) : (step.matchCase ? row.text : row.text.toLocaleLowerCase()).includes(query);
-    if (step.action === 'exclude') return found ? [] : [row];
-    if (!found) return [];
-    if (step.action !== 'extract' || !match) return [row];
-    const fields = match.groups ? { ...match.groups } : Object.fromEntries(match.slice(1).map((value, i) => [String(i + 1), value ?? '']));
-    return [{ ...row, text: match.length > 1 ? match.slice(1).map(value => value ?? '').join('\t') : match[0], fields }];
-  });
+  const exclude = step.action === 'exclude';
+  if (!step.regex && step.action !== 'extract') {
+    if (step.matchCase) return rows.filter(row => row.text.includes(step.query) !== exclude);
+    const query = step.query.toLocaleLowerCase();
+    // Turkish, Azeri and Lithuanian have locale-specific lowercase mappings.
+    if ("IİI\u0301".toLocaleLowerCase() !== "IİI\u0301".toLowerCase()) {
+      return rows.filter(row => row.text.toLocaleLowerCase().includes(query) !== exclude);
+    }
+    return rows.filter(row => row.text.toLowerCase().includes(query) !== exclude);
+  }
+  const pattern = new RegExp(step.query, step.matchCase ? 'u' : 'iu');
+  if (step.action !== 'extract') return rows.filter(row => pattern.test(row.text) !== exclude);
+  const result: ResultRow[] = [];
+  for (const row of rows) {
+    const match = pattern.exec(row.text);
+    if (!match) continue;
+    const captures = match.slice(1).map(value => value ?? '');
+    const fields = match.groups ? { ...match.groups } : Object.fromEntries(captures.map((value, i) => [String(i + 1), value]));
+    result.push({ ...row, text: captures.length ? captures.join('\t') : match[0], fields });
+  }
+  return result;
 }
 
 export function exportResultRows(rows: ResultRow[], format: 'csv' | 'json') {

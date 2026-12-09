@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 #[derive(Debug, Clone)]
 pub struct DecodedText {
@@ -239,90 +239,111 @@ pub fn search_directory_stream(
     let max_results = max_results.min(MAX_DIRECTORY_MATCHES);
     let mut total = 0;
     let mut preview_bytes = 0;
-    for entry in walker.into_iter().filter_entry(|entry| {
-        entry.depth() == 0
-            || includes(
-                &entry.file_name().to_string_lossy(),
-                entry.file_type().is_dir(),
-            )
-    }) {
-        if cancel.is_cancelled() || summary.truncated {
-            break;
-        }
-        let mut batch = DirectorySearchReport::default();
-        let path = match entry {
-            Ok(entry) if entry.file_type().is_file() && file_glob.matches(entry.path()) => {
-                entry.into_path()
-            }
-            Ok(_) => continue,
-            Err(error) => {
-                batch.skipped.push(error.to_string());
+    let entries = walker
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || includes(
+                    &entry.file_name().to_string_lossy(),
+                    entry.file_type().is_dir(),
+                )
+        })
+        .filter(|entry| {
+            entry.as_ref().map_or(true, |e| {
+                e.file_type().is_file() && file_glob.matches(e.path())
+            })
+        });
+    if !cancel.is_cancelled() {
+        crate::parallel::ordered(
+            entries,
+            crate::parallel::worker_count(),
+            |entry, buffer, send| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let mut batch = DirectorySearchReport::default();
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        batch.skipped.push(error.to_string());
+                        send(batch);
+                        return;
+                    }
+                };
+                let path = entry.path();
+                batch.files_scanned = 1;
+                let decoded = entry.metadata().map_err(io::Error::from).and_then(|meta| {
+                    if meta.len() > options.max_file_size {
+                        return Err(io::Error::other("文件超过搜索大小限制"));
+                    }
+                    read_search_text(path, options.max_file_size, cancel, buffer, &matcher)
+                });
+                match decoded {
+                    Err(error) => batch.skipped.push(format!("{}: {error}", path.display())),
+                    Ok(Some(decoded)) => {
+                        let mut matches = Vec::new();
+                        matcher.visit_bounded_matches(&decoded.text, false, |hit| {
+                            if cancel.is_cancelled() {
+                                return false;
+                            }
+                            matches.push(hit);
+                            if matches.len() < 128 {
+                                return true;
+                            }
+                            batch.hits.push(FileHit {
+                                path: path.into(),
+                                encoding: decoded.encoding,
+                                matches: std::mem::take(&mut matches),
+                            });
+                            send(std::mem::take(&mut batch))
+                        });
+                        if !matches.is_empty() {
+                            batch.hits.push(FileHit {
+                                path: path.into(),
+                                encoding: decoded.encoding,
+                                matches,
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                }
+                if !cancel.is_cancelled() {
+                    send(batch);
+                }
+            },
+            |mut batch| {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                summary.files_scanned += batch.files_scanned;
+                for file in &mut batch.hits {
+                    let count = file
+                        .matches
+                        .iter()
+                        .take_while(|hit| {
+                            let bytes = hit.line_text.len() + hit.matched_text.len();
+                            if total >= max_results
+                                || bytes > MAX_DIRECTORY_PREVIEW_BYTES - preview_bytes
+                            {
+                                summary.truncated = true;
+                                return false;
+                            }
+                            total += 1;
+                            preview_bytes += bytes;
+                            true
+                        })
+                        .count();
+                    file.matches.truncate(count);
+                }
+                batch.hits.retain(|f| !f.matches.is_empty());
+                batch.files_scanned = summary.files_scanned;
+                batch.elapsed_ms = started.elapsed().as_millis() as u64;
                 if !emit(batch) {
                     cancel.cancel();
                 }
-                continue;
-            }
-        };
-        let decoded = fs::metadata(&path).and_then(|meta| {
-            if meta.len() > options.max_file_size {
-                Err(io::Error::other("文件超过搜索大小限制"))
-            } else {
-                read_search_text(&path, options.max_file_size, cancel)
-            }
-        });
-        if cancel.is_cancelled() {
-            break;
-        }
-        summary.files_scanned += 1;
-        match decoded {
-            Err(error) => batch.skipped.push(format!("{}: {error}", path.display())),
-            Ok(decoded) => {
-                let mut matches = Vec::new();
-                matcher.visit_bounded_matches(&decoded.text, false, |hit| {
-                    if cancel.is_cancelled() {
-                        return false;
-                    }
-                    let hit_bytes = hit.line_text.len() + hit.matched_text.len();
-                    if total >= max_results
-                        || hit_bytes > MAX_DIRECTORY_PREVIEW_BYTES - preview_bytes
-                    {
-                        summary.truncated = true;
-                        return false;
-                    }
-                    preview_bytes += hit_bytes;
-                    matches.push(hit);
-                    total += 1;
-                    if matches.len() == 128 {
-                        let report = DirectorySearchReport {
-                            hits: vec![FileHit {
-                                path: path.clone(),
-                                encoding: decoded.encoding,
-                                matches: std::mem::take(&mut matches),
-                            }],
-                            files_scanned: summary.files_scanned,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        };
-                        if !emit(report) {
-                            cancel.cancel();
-                        }
-                    }
-                    !cancel.is_cancelled()
-                });
-                if !matches.is_empty() {
-                    batch.hits.push(FileHit {
-                        path,
-                        encoding: decoded.encoding,
-                        matches,
-                    });
-                }
-            }
-        }
-        batch.files_scanned = summary.files_scanned;
-        batch.elapsed_ms = started.elapsed().as_millis() as u64;
-        if !emit(batch) {
-            cancel.cancel();
-        }
+                !cancel.is_cancelled() && !summary.truncated
+            },
+        );
     }
     summary.cancelled = cancel.is_cancelled();
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -333,9 +354,11 @@ fn read_search_text(
     path: &Path,
     limit: u64,
     cancel: &crate::analyse::CancellationToken,
-) -> io::Result<DecodedText> {
+    bytes: &mut Vec<u8>,
+    matcher: &SearchMatcher,
+) -> io::Result<Option<DecodedText>> {
     let mut file = fs::File::open(path)?.take(limit.saturating_add(1));
-    let mut bytes = Vec::new();
+    bytes.clear();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         if cancel.is_cancelled() {
@@ -353,7 +376,10 @@ fn read_search_text(
     if is_probably_binary(&bytes) {
         return Err(io::Error::other("跳过二进制文件"));
     }
-    Ok(decode_owned_bytes(bytes))
+    if matcher.definite_miss(bytes) {
+        return Ok(None);
+    }
+    Ok(Some(decode_owned_bytes(std::mem::take(bytes))))
 }
 
 pub fn preview_directory_replace(
@@ -373,116 +399,148 @@ pub fn preview_directory_replace(
     let mut skipped = Vec::new();
     let mut retained_bytes = 0usize;
     let mut retained_matches = 0usize;
-    for entry in walker.into_iter().filter_entry(|entry| {
-        entry.depth() == 0
-            || includes(
-                &entry.file_name().to_string_lossy(),
-                entry.file_type().is_dir(),
-            )
-    }) {
-        let path = match entry {
-            Ok(entry) if entry.file_type().is_file() && file_glob.matches(entry.path()) => {
-                entry.into_path()
-            }
-            Ok(_) => continue,
-            Err(error) => {
-                skipped.push(error.to_string());
-                continue;
-            }
-        };
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.permissions().readonly() => {
-                skipped.push(format!("{}: read-only file", path.display()));
-                continue;
-            }
-            Ok(metadata) if metadata.len() > options.max_file_size.min(20 * 1024 * 1024) => {
-                skipped.push(format!("{}: file too large", path.display()));
-                continue;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                skipped.push(format!("{}: {err}", path.display()));
-                continue;
-            }
-        }
-        let limit = options.max_file_size.min(20 * 1024 * 1024);
-        let snapshot = fs::File::open(&path).and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-            Ok(bytes)
+    const LIMIT: usize = 64 * 1024 * 1024;
+    enum Preview {
+        File(FileReplacePreview, usize),
+        Skip(String),
+        Full,
+        Empty,
+    }
+    let entries = walker
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || includes(
+                    &entry.file_name().to_string_lossy(),
+                    entry.file_type().is_dir(),
+                )
+        })
+        .filter(|entry| {
+            entry.as_ref().map_or(true, |e| {
+                e.file_type().is_file() && file_glob.matches(e.path())
+            })
         });
-        match snapshot {
-            Ok(original_bytes) => {
-                if original_bytes.len() as u64 > limit || is_probably_binary(&original_bytes) {
-                    skipped.push(format!(
-                        "{}: 文件大小或类型已变化，请重新预览",
-                        path.display()
-                    ));
-                    continue;
+    let limit = options.max_file_size.min(20 * 1024 * 1024);
+    let prepare = |entry: Result<DirEntry, walkdir::Error>| -> Result<Preview, String> {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let error = |e: io::Error| format!("{}: {e}", path.display());
+        let meta = entry.metadata().map_err(|e| error(e.into()))?;
+        if meta.permissions().readonly() {
+            return Err(format!("{}: read-only file", path.display()));
+        }
+        if meta.len() > limit {
+            return Err(format!("{}: file too large", path.display()));
+        }
+        let mut original_bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(path)
+            .and_then(|f| f.take(limit + 1).read_to_end(&mut original_bytes))
+            .map_err(error)?;
+        if original_bytes.len() as u64 > limit || is_probably_binary(&original_bytes) {
+            return Err(format!(
+                "{}: 文件大小或类型已变化，请重新预览",
+                path.display()
+            ));
+        }
+        if original_bytes.is_ascii() && matcher.definite_miss(&original_bytes) {
+            return Ok(Preview::Empty);
+        }
+        let decoded = decode_bytes(&original_bytes);
+        if decoded.had_errors {
+            return Err(format!(
+                "{}: 解码含有无效字符，请先选择正确编码",
+                path.display()
+            ));
+        }
+        if !matches!(decoded.encoding, EncodingKind::Utf8 | EncodingKind::Utf8Bom)
+            && encode_text(&decoded.text, decoded.encoding).ok().as_deref()
+                != Some(original_bytes.as_slice())
+        {
+            return Err(format!(
+                "{}: 编码不能无损往返，请先转换为 UTF-8",
+                path.display()
+            ));
+        }
+        let available = LIMIT.saturating_sub(original_bytes.len() + decoded.text.len());
+        let Some(outcome) = bounded_replace_with_matcher(
+            &decoded.text,
+            replacement,
+            options,
+            &matcher,
+            available,
+            100_000,
+        ) else {
+            return Ok(Preview::Full);
+        };
+        if outcome.count == 0 {
+            return Ok(Preview::Empty);
+        }
+        let size = original_bytes.len()
+            + decoded.text.len()
+            + outcome.text.len()
+            + outcome.replacements.iter().map(String::len).sum::<usize>()
+            + outcome
+                .matches
+                .iter()
+                .map(|m| m.line_text.len() + m.matched_text.len())
+                .sum::<usize>();
+        Ok(Preview::File(
+            FileReplacePreview {
+                path: path.into(),
+                original_bytes,
+                original_text: decoded.text,
+                encoding: decoded.encoding,
+                outcome,
+            },
+            size,
+        ))
+    };
+    crate::parallel::ordered(
+        entries,
+        crate::parallel::worker_count(),
+        |entry, _, send| {
+            send(prepare(entry).unwrap_or_else(Preview::Skip));
+        },
+        |result| {
+            match result {
+                Preview::Empty => return true,
+                Preview::Skip(message) => {
+                    skipped.push(message);
+                    return true;
                 }
-                let decoded = decode_bytes(&original_bytes);
-                if decoded.had_errors {
-                    skipped.push(format!(
-                        "{}: 解码含有无效字符，请先选择正确编码",
-                        path.display()
-                    ));
-                    continue;
-                }
-                if encode_text(&decoded.text, decoded.encoding).ok().as_deref()
-                    != Some(original_bytes.as_slice())
-                {
-                    skipped.push(format!(
-                        "{}: 编码不能无损往返，请先转换为 UTF-8",
-                        path.display()
-                    ));
-                    continue;
-                }
-                let remaining_bytes = (64usize * 1024 * 1024)
-                    .saturating_sub(retained_bytes)
-                    .saturating_sub(original_bytes.len())
-                    .saturating_sub(decoded.text.len());
-                let Some(outcome) = bounded_replace_with_matcher(
-                    &decoded.text,
-                    replacement,
-                    options,
-                    &matcher,
-                    remaining_bytes,
-                    100_000usize.saturating_sub(retained_matches),
-                ) else {
-                    skipped
-                        .push("替换预览达到 64 MB 或 100000 项限制，请缩小范围后继续".to_owned());
-                    break;
-                };
-                if outcome.count > 0 {
-                    let size = original_bytes.len()
-                        + decoded.text.len()
-                        + outcome.text.len()
-                        + outcome.replacements.iter().map(String::len).sum::<usize>()
-                        + outcome
+                Preview::File(file, size) => {
+                    // The bounded replacement path charges both the replacement strings
+                    // and their output copies before allocating the final output.
+                    let working = file.original_bytes.len()
+                        + file.original_text.len() * 2
+                        + file
+                            .outcome
                             .matches
                             .iter()
-                            .map(|mat| mat.line_text.len() + mat.matched_text.len())
+                            .map(|m| m.line_text.len() + m.matched_text.len())
+                            .sum::<usize>()
+                        + 2 * file
+                            .outcome
+                            .replacements
+                            .iter()
+                            .map(String::len)
                             .sum::<usize>();
-                    retained_bytes = retained_bytes.saturating_add(size);
-                    retained_matches = retained_matches.saturating_add(outcome.count);
-                    if retained_bytes > 64 * 1024 * 1024 || retained_matches > 100_000 {
-                        skipped.push(
-                            "替换预览达到 64 MB 或 100000 项限制，请缩小范围后继续".to_owned(),
-                        );
-                        break;
+                    if retained_bytes + working <= LIMIT
+                        && retained_bytes + size <= LIMIT
+                        && retained_matches + file.outcome.count <= 100_000
+                    {
+                        retained_bytes += size;
+                        retained_matches += file.outcome.count;
+                        previews.push(file);
+                        return true;
                     }
-                    previews.push(FileReplacePreview {
-                        original_bytes,
-                        original_text: decoded.text,
-                        path,
-                        outcome,
-                        encoding: decoded.encoding,
-                    });
                 }
+                Preview::Full => {}
             }
-            Err(err) => skipped.push(format!("{}: {err}", path.display())),
-        }
-    }
+            skipped.push("替换预览达到 64 MB 或 100000 项限制，请缩小范围后继续".into());
+            false
+        },
+    );
     Ok((previews, skipped))
 }
 
@@ -642,7 +700,7 @@ pub(crate) fn is_probably_binary(bytes: &[u8]) -> bool {
         return false;
     }
     let sample = &bytes[..bytes.len().min(8192)];
-    if sample.contains(&0) {
+    if memchr::memchr(0, sample).is_some() {
         return true;
     }
     let control_count = sample
@@ -1066,7 +1124,7 @@ pub fn inspect_text_sample(
         Some(encoding) => decode_owned_bytes_with_encoding(bytes, encoding),
         None => decode_owned_bytes(bytes),
     };
-    if decoded.text.contains('\0') {
+    if memchr::memchr(0, decoded.text.as_bytes()).is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "不支持将二进制文件作为文本打开；原文件未修改",
@@ -1083,11 +1141,15 @@ pub fn read_text_cancellable(
     cancel: &crate::analyse::CancellationToken,
 ) -> io::Result<DecodedText> {
     const LIMIT: u64 = MAX_FULL_TEXT_BYTES;
-    if fs::metadata(path)?.len() > LIMIT {
+    let byte_len = fs::metadata(path)?.len();
+    if byte_len > LIMIT {
         return Err(io::Error::other("全文搜索/分析超过 2 GiB 后台内存安全上限"));
     }
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
+    }
     let mut file = fs::File::open(path)?.take(LIMIT + 1);
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(byte_len as usize);
     let mut buffer = vec![0u8; 4 * 1024 * 1024];
     loop {
         if cancel.is_cancelled() {
@@ -1114,14 +1176,43 @@ pub fn search_file_stream(
     mut emit: impl FnMut(DirectorySearchReport) -> bool,
 ) -> Result<bool, SearchError> {
     let matcher = SearchMatcher::new(query, options)?;
+    search_file_with_matcher(path, query, options, encoding, cancel, &matcher, &mut emit)
+}
+
+pub fn search_file_with_matcher(
+    path: &Path,
+    query: &str,
+    options: &SearchOptions,
+    encoding: Option<EncodingKind>,
+    cancel: &crate::analyse::CancellationToken,
+    matcher: &SearchMatcher,
+    mut emit: impl FnMut(DirectorySearchReport) -> bool,
+) -> Result<bool, SearchError> {
+    let escaped = options.mode != crate::SearchMode::Literal;
+    let logical_newlines = (query.contains('\n') || (escaped && query.contains(r"\n")))
+        && !(query.contains('\r') || (escaped && query.contains(r"\r")));
+    if !logical_newlines
+        && matches!(
+            encoding,
+            None | Some(EncodingKind::Utf8 | EncodingKind::Utf8Bom)
+        )
+        && fs::metadata(path)
+            .is_ok_and(|m| (STREAM_BLOCK as u64..=MAX_FULL_TEXT_BYTES).contains(&m.len()))
+        && let Some(window) = line_window(query, options)
+    {
+        if let Some(truncated) = search_utf8_blocks(
+            path, encoding, cancel, matcher, window, query, options, &mut emit,
+        )
+        .map_err(|e| SearchError::ReadFile(e.to_string()))?
+        {
+            return Ok(truncated);
+        }
+    }
     let decoded = read_text_cancellable(path, encoding, cancel)
         .map_err(|e| SearchError::ReadFile(e.to_string()))?;
     let mut batch = Vec::new();
     let mut total = 0;
     let mut truncated = false;
-    let escaped = options.mode != crate::SearchMode::Literal;
-    let logical_newlines = (query.contains('\n') || (escaped && query.contains(r"\n")))
-        && !(query.contains('\r') || (escaped && query.contains(r"\r")));
     matcher.visit_bounded_matches(&decoded.text, logical_newlines, |hit| {
         if cancel.is_cancelled() {
             return false;
@@ -1157,6 +1248,381 @@ pub fn search_file_stream(
         });
     }
     Ok(truncated)
+}
+
+const STREAM_BLOCK: usize = 4 * 1024 * 1024;
+
+fn line_window(query: &str, options: &SearchOptions) -> Option<Option<usize>> {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+    fn safe(hir: &Hir) -> bool {
+        match hir.kind() {
+            HirKind::Look(_) => false,
+            HirKind::Literal(l) => memchr::memchr2(b'\r', b'\n', &l.0).is_none(),
+            HirKind::Class(Class::Unicode(c)) => !c.iter().any(|r| {
+                ['\r', '\n']
+                    .iter()
+                    .any(|c| (r.start()..=r.end()).contains(c))
+            }),
+            HirKind::Class(Class::Bytes(c)) => !c.iter().any(|r| {
+                [b'\r', b'\n']
+                    .iter()
+                    .any(|c| (r.start()..=r.end()).contains(c))
+            }),
+            kind => kind.subs().iter().all(safe),
+        }
+    }
+    match options.mode {
+        crate::SearchMode::Literal => {
+            (!query.contains(['\r', '\n'])).then_some(Some(query.len().saturating_mul(4)))
+        }
+        crate::SearchMode::Extended => (!crate::search::translate_extended(query)
+            .contains(['\r', '\n']))
+        .then_some(Some(query.len().saturating_mul(4))),
+        crate::SearchMode::Regex => {
+            let hir = regex_syntax::ParserBuilder::new()
+                .case_insensitive(!options.match_case)
+                .multi_line(true)
+                .build()
+                .parse(query)
+                .ok()?;
+            safe(&hir).then(|| hir.properties().maximum_len())
+        }
+    }
+}
+
+// A line may be larger than RAM. Keep the preview context and literal overlap,
+// carrying source coordinates and the non-overlapping match cursor across windows.
+#[allow(clippy::too_many_arguments)]
+fn search_long_lines(
+    file: &fs::File,
+    path: &Path,
+    bom: u64,
+    size: u64,
+    encoding: EncodingKind,
+    overlap: usize,
+    cancel: &crate::analyse::CancellationToken,
+    matcher: &SearchMatcher,
+    emit: &mut impl FnMut(DirectorySearchReport) -> bool,
+) -> io::Result<Option<bool>> {
+    use crate::parallel::read_at;
+    let mut buffer = Vec::new();
+    let load = |base: u64, len: usize, buf: &mut Vec<u8>| -> io::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
+        }
+        buf.resize(len.min((size - base) as usize), 0);
+        read_at(file, base, buf)
+    };
+    // A bounded probe may end inside a UTF-8 character. Reject actual invalid
+    // sequences before emitting anything, falling back to the selected decoder.
+    let valid_len = |base: u64, buf: &[u8]| match std::str::from_utf8(buf) {
+        Ok(_) => Some(buf.len()),
+        Err(e) if e.error_len().is_none() && base + (buf.len() as u64) < size => {
+            Some(e.valid_up_to())
+        }
+        _ => None,
+    };
+    let mut base = bom;
+    while base < size {
+        load(base, STREAM_BLOCK, &mut buffer)?;
+        let Some(n) = valid_len(base, &buffer) else {
+            return Ok(None);
+        };
+        if memchr::memchr(0, &buffer).is_some() {
+            return Err(io::Error::other(
+                "不支持将二进制文件作为文本打开；原文件未修改",
+            ));
+        }
+        base += n as u64;
+    }
+    if file.metadata()?.len() != size {
+        return Ok(None);
+    }
+    base = bom;
+    let mut from = bom;
+    let mut consumed = bom;
+    let (mut line, mut column) = (0, 0);
+    let mut batch = Vec::new();
+    let mut count = 0;
+    let mut truncated = false;
+    let mut deliver = |matches| {
+        emit(DirectorySearchReport {
+            hits: vec![FileHit {
+                path: path.into(),
+                encoding,
+                matches,
+            }],
+            ..Default::default()
+        })
+    };
+    while from < size && !truncated && !cancel.is_cancelled() {
+        load(base, STREAM_BLOCK + overlap.max(4096) + 2048, &mut buffer)?;
+        let n = valid_len(base, &buffer).ok_or_else(|| io::Error::other("文件内容已变化"))?;
+        let text = std::str::from_utf8(&buffer[..n]).map_err(io::Error::other)?;
+        if memchr::memchr(0, text.as_bytes()).is_some() {
+            return Err(io::Error::other(
+                "不支持将二进制文件作为文本打开；原文件未修改",
+            ));
+        }
+        let mut end = ((from - base) as usize + STREAM_BLOCK).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < text.len() && text.as_bytes()[end - 1] == b'\r' && text.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        let start = (consumed.max(from) - base) as usize;
+        if start < end {
+            consumed = base
+                + matcher.visit_literal_window(text, start, end, |mut hit| {
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                    if count == MAX_DIRECTORY_MATCHES {
+                        truncated = true;
+                        return false;
+                    }
+                    count += 1;
+                    hit.range.start += (base - bom) as usize;
+                    hit.range.end += (base - bom) as usize;
+                    if hit.line == 1 {
+                        hit.column += column;
+                        hit.line_text_start_column += column;
+                    }
+                    if let Some((l, c)) = &mut hit.end_position {
+                        if *l == 1 {
+                            *c += column;
+                        }
+                        *l += line;
+                    }
+                    hit.line += line;
+                    batch.push(hit);
+                    if batch.len() == 128 && !deliver(std::mem::take(&mut batch)) {
+                        cancel.cancel();
+                    }
+                    !cancel.is_cancelled()
+                }) as u64;
+        }
+        from = base + end as u64;
+        if from == size {
+            break;
+        }
+        let mut prefix = end.saturating_sub(1028);
+        while !text.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        if prefix > 0 && text.as_bytes()[prefix - 1] == b'\r' && text.as_bytes()[prefix] == b'\n' {
+            prefix -= 1;
+        }
+        let advanced = &text[..prefix];
+        let bytes = advanced.as_bytes();
+        if let Some(last) = memchr::memrchr2(b'\r', b'\n', bytes) {
+            line += crate::search::count_line_breaks(bytes);
+            column = advanced[last + 1..].encode_utf16().count();
+        } else {
+            column += if advanced.is_ascii() {
+                prefix
+            } else {
+                advanced.encode_utf16().count()
+            };
+        }
+        base += prefix as u64;
+    }
+    if !batch.is_empty() {
+        deliver(batch);
+    }
+    Ok(Some(truncated))
+}
+
+fn search_utf8_blocks(
+    path: &Path,
+    encoding: Option<EncodingKind>,
+    cancel: &crate::analyse::CancellationToken,
+    matcher: &SearchMatcher,
+    window: Option<usize>,
+    query: &str,
+    options: &SearchOptions,
+    emit: &mut impl FnMut(DirectorySearchReport) -> bool,
+) -> io::Result<Option<bool>> {
+    use crate::parallel::{ordered, read_at, worker_count};
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_FULL_TEXT_BYTES {
+        return Ok(None);
+    }
+    let mut probe = vec![0u8; (64 * 1024).min(size as usize)];
+    read_at(&file, 0, &mut probe)?;
+    if is_probably_binary(&probe)
+        || probe.starts_with(&[255, 254])
+        || probe.starts_with(&[254, 255])
+    {
+        return Ok(None);
+    }
+    let bom = if probe.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
+    let encoding = encoding.unwrap_or(if bom == 3 {
+        EncodingKind::Utf8Bom
+    } else {
+        EncodingKind::Utf8
+    });
+    let mut spans = Vec::new();
+    let mut start = bom;
+    while start < size {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
+        }
+        let mut end = (start + STREAM_BLOCK as u64).min(size);
+        if end < size {
+            let len = probe.len().min((size - end) as usize);
+            let probe = &mut probe[..len];
+            read_at(&file, end, probe)?;
+            // Start the next partition at a complete line. Very long lines use the
+            // same bounded-preview matcher on the decoded source.
+            let Some(i) = memchr::memchr2(b'\r', b'\n', probe) else {
+                if let Some(overlap) = window.filter(|n| *n <= STREAM_BLOCK) {
+                    return search_long_lines(
+                        &file, path, bom, size, encoding, overlap, cancel, matcher, emit,
+                    );
+                }
+                if options.mode == crate::SearchMode::Regex {
+                    return crate::file_regex::search(
+                        &file, path, bom, size, encoding, query, options, cancel, emit,
+                    );
+                }
+                return Ok(None);
+            };
+            if probe[i] == b'\r' && i + 1 == len && end + (len as u64) < size {
+                return Ok(None);
+            }
+            end +=
+                (i + 1 + usize::from(probe[i] == b'\r' && probe.get(i + 1) == Some(&b'\n'))) as u64;
+        }
+        spans.push((start, end));
+        start = end;
+    }
+    let load = |(start, end): (u64, u64), buffer: &mut Vec<u8>| {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "任务已取消"));
+        }
+        buffer.resize((end - start) as usize, 0);
+        read_at(&file, start, buffer)
+    };
+    // Validate every partition before delivering any hits, including after the hit cap.
+    let mut candidates = Vec::new();
+    let mut lines = 0;
+    let mut validation = Ok(true);
+    ordered(
+        spans,
+        worker_count(),
+        |span, buffer, send| {
+            let result = load(span, buffer).and_then(|()| {
+                if memchr::memchr(0, buffer).is_some() {
+                    return Err(io::Error::other(
+                        "不支持将二进制文件作为文本打开；原文件未修改",
+                    ));
+                }
+                let Ok(text) = std::str::from_utf8(buffer) else {
+                    return Ok(None);
+                };
+                let count = crate::search::count_line_breaks(buffer);
+                Ok(Some((span, count, matcher.ranges(text).next().is_some())))
+            });
+            send(result);
+        },
+        |result| match result {
+            Ok(Some((span, count, found))) => {
+                if found {
+                    candidates.push((span, lines));
+                }
+                lines += count;
+                true
+            }
+            Ok(None) => {
+                validation = Ok(false);
+                false
+            }
+            Err(e) => {
+                validation = Err(e);
+                false
+            }
+        },
+    );
+    if !validation? || file.metadata()?.len() != size {
+        return Ok(None);
+    }
+    let mut total = 0;
+    let mut truncated = false;
+    let mut error = None;
+    ordered(
+        candidates,
+        worker_count(),
+        |(span, line), buffer, send| {
+            let result = load(span, buffer).and_then(|()| {
+                let text = std::str::from_utf8(buffer).map_err(io::Error::other)?;
+                if memchr::memchr(0, buffer).is_some() {
+                    return Err(io::Error::other(
+                        "不支持将二进制文件作为文本打开；原文件未修改",
+                    ));
+                }
+                let mut batch = Vec::new();
+                matcher.visit_bounded_matches(text, false, |mut hit| {
+                    hit.line += line;
+                    hit.range.start += (span.0 - bom) as usize;
+                    hit.range.end += (span.0 - bom) as usize;
+                    if let Some((end, _)) = &mut hit.end_position {
+                        *end += line;
+                    }
+                    batch.push(hit);
+                    !cancel.is_cancelled()
+                        && (batch.len() < 128 || send(Ok(std::mem::take(&mut batch))))
+                });
+                if !batch.is_empty() && !cancel.is_cancelled() {
+                    send(Ok(batch));
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                send(Err(e));
+            }
+        },
+        |batch| {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let mut matches = match batch {
+                Ok(b) => b,
+                Err(e) => {
+                    error = Some(e);
+                    return false;
+                }
+            };
+            let left = MAX_DIRECTORY_MATCHES - total;
+            truncated = matches.len() > left;
+            matches.truncate(left);
+            total += matches.len();
+            if !matches.is_empty()
+                && !emit(DirectorySearchReport {
+                    hits: vec![FileHit {
+                        path: path.into(),
+                        encoding,
+                        matches,
+                    }],
+                    ..Default::default()
+                })
+            {
+                cancel.cancel();
+            }
+            !cancel.is_cancelled() && !truncated
+        },
+    );
+    if let Some(e) = error {
+        Err(e)
+    } else {
+        Ok(Some(truncated))
+    }
 }
 
 #[cfg(test)]

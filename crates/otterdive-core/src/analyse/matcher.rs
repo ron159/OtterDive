@@ -11,8 +11,7 @@ use super::{
 
 const LITERAL_CHUNK_BYTES: usize = 64 * 1024;
 const REGEX_BACKTRACK_LIMIT: usize = 1_000_000;
-const UNIVERSAL_NEWLINE_PATTERN: &str =
-    r"(?:\r\n|[\n\r\x0B\x0C\u{0085}\u{2028}\u{2029}])";
+const UNIVERSAL_NEWLINE_PATTERN: &str = r"(?:\r\n|[\n\r\x0B\x0C\u{0085}\u{2028}\u{2029}])";
 
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
@@ -130,6 +129,30 @@ impl AnalyseMatcherBackend for FunctionalRegexBackend {
             }
         };
         let search_text = format!("(?{flags}:{search_text})");
+        // Parse Analyse's historical dialect before constructing the regular
+        // engine. For example, \< is a word boundary here and inline R is
+        // invalid, whereas the regular-expression crate accepts both differently.
+        let parsed = fancy_regex::Expr::parse_tree(&search_text).map_err(|error| {
+            AnalysePatternError::new(
+                pattern.id,
+                AnalysePatternErrorKind::InvalidRegex,
+                error.to_string(),
+            )
+        })?;
+        if regular_expression(&parsed.expr) {
+            let mut canonical = String::new();
+            parsed.expr.to_str(&mut canonical, 0);
+            if let Ok(regex) = RegexBuilder::new(&canonical)
+                .case_insensitive(!pattern.match_case)
+                .build()
+            {
+                return Ok(Box::new(FunctionalRegexMatcher {
+                    pattern_id: pattern.id,
+                    regex: FunctionalRegex::Regular(regex),
+                    whole_word: pattern.whole_word,
+                }));
+            }
+        }
         let mut builder = FancyRegexBuilder::new(&search_text);
         builder
             .case_insensitive(!pattern.match_case)
@@ -144,15 +167,54 @@ impl AnalyseMatcherBackend for FunctionalRegexBackend {
 
         Ok(Box::new(FunctionalRegexMatcher {
             pattern_id: pattern.id,
-            regex,
+            regex: FunctionalRegex::Fancy(regex, lookbehind_literal(pattern)),
             whole_word: pattern.whole_word,
         }))
     }
 }
 
+fn regular_expression(expr: &fancy_regex::Expr) -> bool {
+    use fancy_regex::{Assertion, Expr};
+    match expr {
+        Expr::Empty | Expr::Any { .. } | Expr::Literal { .. } | Expr::Delegate { .. } => true,
+        Expr::Assertion(
+            Assertion::StartText
+            | Assertion::EndText
+            | Assertion::StartLine { .. }
+            | Assertion::EndLine { .. },
+        ) => true,
+        Expr::Group(child) | Expr::Repeat { child, .. } => regular_expression(child),
+        Expr::Concat(children) | Expr::Alt(children) => children.iter().all(regular_expression),
+        _ => false,
+    }
+}
+
+enum FunctionalRegex {
+    Regular(Regex),
+    Fancy(FancyRegex, Option<memchr::memmem::Finder<'static>>),
+}
+
+// Accept only a fixed positive lookbehind followed by a required plain literal.
+// Every component is line local and contains no regex syntax or mode switches.
+fn lookbehind_literal(pattern: &AnalysePattern) -> Option<memchr::memmem::Finder<'static>> {
+    if !pattern.match_case || pattern.search_type != AnalyseSearchType::Regex {
+        return None;
+    }
+    let (prefix, suffix) = pattern.search_text.strip_prefix("(?<=")?.split_once(')')?;
+    if [prefix, suffix].iter().any(|s| {
+        s.is_empty()
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _=-".contains(&b))
+    }) {
+        return None;
+    }
+    Some(memchr::memmem::Finder::new(&format!("{prefix}{suffix}")).into_owned())
+}
+
 struct FunctionalRegexMatcher {
     pattern_id: PatternId,
-    regex: FancyRegex,
+    regex: FunctionalRegex,
     whole_word: bool,
 }
 
@@ -165,20 +227,109 @@ impl CompiledAnalyseMatcher for FunctionalRegexMatcher {
     ) -> Result<Vec<RawMatch>, AnalysePatternError> {
         self.check_cancelled(cancel)?;
         let mut matches = Vec::new();
-        for found in self.regex.find_iter(text) {
-            self.check_cancelled(cancel)?;
-            let found = found.map_err(|error| {
-                AnalysePatternError::new(
-                    self.pattern_id,
-                    AnalysePatternErrorKind::Backend,
-                    error.to_string(),
-                )
-            })?;
-            if self.whole_word && !is_whole_word(text, found.start(), found.end()) {
-                continue;
+        let add = |matches: &mut Vec<_>, start, end| {
+            if !self.whole_word || is_whole_word(text, start, end) {
+                matches.extend(line_index.raw_match(start, end));
             }
-            if let Some(raw_match) = line_index.raw_match(found.start(), found.end()) {
-                matches.push(raw_match);
+        };
+        let find_fancy = |regex: &FancyRegex, base: usize, slice: &str, matches: &mut Vec<_>| {
+            for found in regex.find_iter(slice) {
+                self.check_cancelled(cancel)?;
+                let found = found.map_err(|e| {
+                    AnalysePatternError::new(
+                        self.pattern_id,
+                        AnalysePatternErrorKind::Backend,
+                        e.to_string(),
+                    )
+                })?;
+                add(matches, base + found.start(), base + found.end());
+            }
+            Ok::<_, AnalysePatternError>(())
+        };
+        match &self.regex {
+            FunctionalRegex::Regular(regex) => {
+                for found in regex.find_iter(text) {
+                    self.check_cancelled(cancel)?;
+                    add(&mut matches, found.start(), found.end());
+                }
+            }
+            FunctionalRegex::Fancy(regex, None) => find_fancy(regex, 0, text, &mut matches)?,
+            FunctionalRegex::Fancy(regex, Some(finder)) => {
+                // A whole-source fancy search can exhaust its VM backtrack limit in a
+                // long gap even for this fixed expression. Delegate uncertain gaps to
+                // that same VM so prefiltering cannot turn an error into success.
+                let safe_gap = REGEX_BACKTRACK_LIMIT / 4;
+                if text.len() > safe_gap {
+                    let mut previous = 0;
+                    let sparse = finder.needle().len() > safe_gap
+                        || finder.find_iter(text.as_bytes()).any(|at| {
+                            let gap = at - previous;
+                            previous = at + finder.needle().len();
+                            gap > safe_gap
+                        })
+                        || text.len() - previous > safe_gap;
+                    if sparse {
+                        find_fancy(regex, 0, text, &mut matches)?;
+                        return Ok(matches);
+                    }
+                }
+                let scan = |bounds: (usize, usize)| {
+                    let (mut start, end) = bounds;
+                    let mut local = Vec::new();
+                    while start < end {
+                        self.check_cancelled(cancel)?;
+                        let Some(at) = finder.find(&text.as_bytes()[start..end]) else {
+                            break;
+                        };
+                        let index = line_index.line_index_at(start + at);
+                        let line = line_index.lines[index];
+                        find_fancy(
+                            regex,
+                            line.start,
+                            &text[line.start..line.content_end],
+                            &mut local,
+                        )?;
+                        start = line_index
+                            .lines
+                            .get(index + 1)
+                            .map_or(end, |next| next.start);
+                    }
+                    Ok::<_, AnalysePatternError>(local)
+                };
+                if text.len() < 4 * 1024 * 1024 {
+                    matches = scan((0, text.len()))?;
+                } else {
+                    let mut error = None;
+                    let mut start = 0;
+                    let ranges = std::iter::from_fn(|| {
+                        if start == text.len() {
+                            return None;
+                        }
+                        let i = line_index.line_index_at((start + 4 * 1024 * 1024).min(text.len()));
+                        let end = line_index.lines.get(i + 1).map_or(text.len(), |l| l.start);
+                        Some((std::mem::replace(&mut start, end), end))
+                    });
+                    crate::parallel::ordered(
+                        ranges,
+                        crate::parallel::worker_count(),
+                        |bounds, _, send| {
+                            send(scan(bounds));
+                        },
+                        |result| match result {
+                            Ok(mut local) => {
+                                matches.append(&mut local);
+                                true
+                            }
+                            Err(e) => {
+                                error = Some(e);
+                                false
+                            }
+                        },
+                    );
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(matches)
@@ -259,20 +410,27 @@ fn compile_literal_pattern(
         ));
     }
 
-    let regex = RegexBuilder::new(&regex::escape(&search_text))
-        .case_insensitive(!pattern.match_case)
-        .build()
-        .map_err(|error| {
-            AnalysePatternError::new(
-                pattern.id,
-                AnalysePatternErrorKind::Backend,
-                error.to_string(),
-            )
-        })?;
+    let matcher = crate::search::SearchMatcher::new(
+        &search_text,
+        &crate::SearchOptions {
+            match_case: pattern.match_case,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        AnalysePatternError::new(
+            pattern.id,
+            AnalysePatternErrorKind::Backend,
+            match e {
+                crate::SearchError::InvalidRegex(error) => error,
+                other => other.to_string(),
+            },
+        )
+    })?;
     let overlap_bytes = search_text.chars().count().saturating_mul(4).max(1);
     Ok(Box::new(LiteralCompiledMatcher {
         pattern_id: pattern.id,
-        regex,
+        matcher,
         whole_word: pattern.whole_word,
         overlap_bytes,
     }))
@@ -280,7 +438,7 @@ fn compile_literal_pattern(
 
 struct LiteralCompiledMatcher {
     pattern_id: u64,
-    regex: Regex,
+    matcher: crate::search::SearchMatcher,
     whole_word: bool,
     overlap_bytes: usize,
 }
@@ -317,10 +475,16 @@ impl CompiledAnalyseMatcher for LiteralCompiledMatcher {
             );
 
             let search_start = chunk_start.max(next_search_start);
-            for found in self.regex.find_iter(&text[search_start..search_end]) {
-                self.check_cancelled(cancel)?;
-                let start = search_start + found.start();
-                let end = search_start + found.end();
+            for (i, (start, end)) in self
+                .matcher
+                .ranges(&text[search_start..search_end])
+                .enumerate()
+            {
+                if i % 256 == 0 {
+                    self.check_cancelled(cancel)?;
+                }
+                let start = search_start + start;
+                let end = search_start + end;
                 if primary_end < text.len() && start >= primary_end {
                     break;
                 }
@@ -354,13 +518,13 @@ impl LiteralCompiledMatcher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineIndex {
     text_len: usize,
     lines: Vec<LineRecord>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LineRecord {
     start: usize,
     content_end: usize,
@@ -369,30 +533,19 @@ struct LineRecord {
 impl LineIndex {
     pub fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity((bytes.len() / 100).min(1_000_000) + 1);
         let mut line_start = 0;
-        let mut index = 0;
-
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\r' => {
-                    lines.push(LineRecord {
-                        start: line_start,
-                        content_end: index,
-                    });
-                    index += usize::from(bytes.get(index + 1) == Some(&b'\n')) + 1;
-                    line_start = index;
-                }
-                b'\n' => {
-                    lines.push(LineRecord {
-                        start: line_start,
-                        content_end: index,
-                    });
-                    index += 1;
-                    line_start = index;
-                }
-                _ => index += 1,
+        for index in memchr::memchr2_iter(b'\r', b'\n', bytes) {
+            if index < line_start {
+                continue;
             }
+            lines.push(LineRecord {
+                start: line_start,
+                content_end: index,
+            });
+            line_start = index
+                + 1
+                + usize::from(bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n'));
         }
         lines.push(LineRecord {
             start: line_start,
@@ -479,7 +632,6 @@ impl LineIndex {
             .partition_point(|line| line.start <= offset.min(self.text_len))
             .saturating_sub(1)
     }
-
 }
 
 fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
@@ -528,6 +680,106 @@ mod tests {
             search_text: search_text.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn conservative_prefilter_and_regular_engine_match_fancy_ranges() {
+        let tail = "\r\ncode=9001 9001 code=1212\rnone\ncode=9001\nend\r";
+        for expr in [
+            r"(?<=code=)9001",
+            r"(?<=code=)9?001|1212",
+            r"(?<=none\n)code",
+            r"(12)\1",
+            r"code=\d+",
+        ] {
+            let text = if expr == r"(?<=code=)9001" {
+                format!(
+                    "{}{tail}",
+                    format!("code=9001\n{}\n", ".".repeat(8192)).repeat(513)
+                )
+            } else {
+                tail.to_owned()
+            };
+            let index = LineIndex::new(&text);
+            let mut p = pattern(expr);
+            p.match_case = true;
+            p.search_type = AnalyseSearchType::Regex;
+            let reference = FancyRegex::new(&format!("(?m:{expr})")).unwrap();
+            let expected: Vec<_> = reference
+                .find_iter(&text)
+                .map(|m| {
+                    let m = m.unwrap_or_else(|e| panic!("{expr}: {e}"));
+                    (m.start(), m.end())
+                })
+                .collect();
+            let matcher = AnalyseMatcherRouter::new().compile(&p).unwrap();
+            let actual: Vec<_> = matcher
+                .find_all(&text, &index, &CancellationToken::new())
+                .unwrap()
+                .iter()
+                .map(|m| (m.start_byte, m.end_byte))
+                .collect();
+            assert_eq!(actual, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn regular_dispatch_retains_analyse_dialect_and_flag_errors() {
+        let text = "cat <cat> scatter";
+        let index = LineIndex::new(text);
+        for expr in [
+            r"\<cat\>",
+            r"(?R)cat",
+            r"(?-u:cat)",
+            r"\h+",
+            r"[[:alpha:]]+",
+            r"(?i:CAT)",
+        ] {
+            let mut p = pattern(expr);
+            p.match_case = true;
+            p.search_type = AnalyseSearchType::Regex;
+            let reference = FancyRegex::new(&format!("(?m:{expr})"));
+            let actual = AnalyseMatcherRouter::new().compile(&p);
+            match (reference, actual) {
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(actual.message, expected.to_string(), "{expr}")
+                }
+                (Ok(expected), Ok(actual)) => {
+                    let want: Vec<_> = expected
+                        .find_iter(text)
+                        .map(|m| {
+                            let m = m.unwrap();
+                            (m.start(), m.end())
+                        })
+                        .collect();
+                    let got: Vec<_> = actual
+                        .find_all(text, &index, &CancellationToken::new())
+                        .unwrap()
+                        .into_iter()
+                        .map(|m| (m.start_byte, m.end_byte))
+                        .collect();
+                    assert_eq!(got, want, "{expr}");
+                }
+                _ => panic!("different compile result for {expr}"),
+            }
+        }
+    }
+
+    #[test]
+    fn lookbehind_prefilter_preserves_whole_source_backtrack_limit_errors() {
+        let mut p = pattern("(?<=code=)9001");
+        p.match_case = true;
+        p.search_type = AnalyseSearchType::Regex;
+        let text = format!("{}code=9001", ".".repeat(1_100_000));
+        let reference = FancyRegex::new(&p.search_text)
+            .unwrap()
+            .find(&text)
+            .unwrap_err();
+        let matcher = AnalyseMatcherRouter::new().compile(&p).unwrap();
+        let error = matcher
+            .find_all(&text, &LineIndex::new(&text), &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(error.message, reference.to_string());
     }
 
     #[test]
@@ -672,9 +924,9 @@ mod tests {
                 .find_all(text, &LineIndex::new(text), &CancellationToken::new())
                 .unwrap();
             assert!(
-                found.iter().any(|found| {
-                    text.get(found.start_byte..found.end_byte) == Some(expected)
-                }),
+                found
+                    .iter()
+                    .any(|found| { text.get(found.start_byte..found.end_byte) == Some(expected) }),
                 "pattern {search_text:?} did not find {expected:?}"
             );
         }

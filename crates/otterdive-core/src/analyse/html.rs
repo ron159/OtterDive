@@ -11,16 +11,14 @@ pub fn write_result_html(
         "<meta charset=\"utf-8\"><pre style=\"margin:0;white-space:pre-wrap;font-family:Consolas,monospace;font-size:{}px\">",
         font_size.clamp(8, 72)
     );
+    output.reserve(lines.iter().map(|line| line.text.len()).sum());
     let line_digits = lines
         .last()
         .map(|line| line.source_line.to_string().len())
         .unwrap_or(1);
     for (line_index, line) in lines.iter().enumerate() {
         if show_line_numbers {
-            write_text(
-                &mut output,
-                &format!("{:>line_digits$}: ", line.source_line),
-            );
+            write!(output, "{:>line_digits$}: ", line.source_line).unwrap();
         }
         write_styled_line(&mut output, line);
         if line_index + 1 < lines.len() {

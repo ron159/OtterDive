@@ -35,11 +35,24 @@ fn unique_name(prefix: &str) -> String {
     )
 }
 
-fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|path| path.join("workbench.db"))
-        .map_err(|error| error.to_string())
+#[derive(Default)]
+pub struct WorkbenchStore(std::sync::Mutex<Option<Connection>>);
+
+fn with_snapshots<T>(
+    app: &tauri::AppHandle,
+    action: impl FnOnce(&mut Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let store = app.state::<WorkbenchStore>();
+    let mut slot = store.0.lock().map_err(|e| e.to_string())?;
+    if slot.is_none() {
+        let path = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("workbench.db");
+        *slot = Some(snapshot_connection(&path)?);
+    }
+    action(slot.as_mut().unwrap())
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -168,8 +181,13 @@ fn read_snapshot_from(connection: &Connection, id: i64) -> Result<Option<Snapsho
     ).optional().map_err(db_error)
 }
 
-pub(crate) fn save_snapshot_at(
-    path: &Path,
+#[cfg(test)]
+fn save_snapshot_at(path: &Path, request: SaveSnapshotRequest) -> Result<SnapshotInfo, String> {
+    save_snapshot_in(&mut snapshot_connection(path)?, request)
+}
+
+fn save_snapshot_in(
+    connection: &mut Connection,
     request: SaveSnapshotRequest,
 ) -> Result<SnapshotInfo, String> {
     let byte_length = request.text.len() + request.metadata.as_ref().map_or(0, String::len);
@@ -183,7 +201,6 @@ pub(crate) fn save_snapshot_at(
         serde_json::from_str::<serde_json::Value>(metadata)
             .map_err(|error| format!("快照元数据无效：{error}"))?;
     }
-    let mut connection = snapshot_connection(path)?;
     let transaction = connection.transaction().map_err(db_error)?;
     // Repeated autosave ticks must not exhaust the user's history quota.
     let previous = transaction.query_row(
@@ -268,10 +285,11 @@ pub async fn save_snapshot(
     app: tauri::AppHandle,
     request: SaveSnapshotRequest,
 ) -> Result<SnapshotInfo, String> {
-    let path = database_path(&app)?;
-    tauri::async_runtime::spawn_blocking(move || save_snapshot_at(&path, request))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        with_snapshots(&app, |db| save_snapshot_in(db, request))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -279,18 +297,18 @@ pub async fn list_snapshots(
     app: tauri::AppHandle,
     request: ListSnapshotsRequest,
 ) -> Result<Vec<SnapshotInfo>, String> {
-    let path = database_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let connection = snapshot_connection(&path)?;
-        let mut statement = connection.prepare(
+        with_snapshots(&app, |connection| {
+            let mut statement = connection.prepare(
             "SELECT id, kind, document_key, title, path, encoding, NULL, created_at, byte_length
              FROM snapshots WHERE kind = ?1 AND (?2 IS NULL OR document_key = ?2) ORDER BY id DESC"
         ).map_err(db_error)?;
-        statement
-            .query_map(params![request.kind.label(), request.key], info_from_row)
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)
+            statement
+                .query_map(params![request.kind.label(), request.key], info_from_row)
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)
+        })
     })
     .await
     .map_err(|error| error.to_string())?
@@ -301,9 +319,8 @@ pub async fn read_snapshot(
     app: tauri::AppHandle,
     request: SnapshotIdRequest,
 ) -> Result<Option<Snapshot>, String> {
-    let path = database_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        read_snapshot_from(&snapshot_connection(&path)?, request.id)
+        with_snapshots(&app, |db| read_snapshot_from(db, request.id))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -314,12 +331,12 @@ pub async fn delete_snapshot(
     app: tauri::AppHandle,
     request: SnapshotIdRequest,
 ) -> Result<(), String> {
-    let path = database_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        snapshot_connection(&path)?
-            .execute("DELETE FROM snapshots WHERE id = ?1", [request.id])
-            .map_err(db_error)?;
-        Ok(())
+        with_snapshots(&app, |db| {
+            db.execute("DELETE FROM snapshots WHERE id = ?1", [request.id])
+                .map_err(db_error)?;
+            Ok(())
+        })
     })
     .await
     .map_err(|error| error.to_string())?
@@ -617,11 +634,16 @@ fn asset_http_client() -> Result<reqwest::Client, String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    reqwest::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn store_local_asset(request: StoreAssetRequest) -> Result<StoredAsset, String> {
@@ -804,17 +826,39 @@ fn read_range(file: &mut File, start: u64, length: usize) -> Result<Vec<u8>, Str
 
 fn cursor_fingerprint(file: &mut File, offset: u64) -> Result<String, String> {
     let start = offset.saturating_sub(128);
-    let bytes = read_range(file, start, (offset - start) as usize)?;
-    // FNV is an inexpensive change detector, not an authenticity check.
+    let mut bytes = [0u8; 128];
+    let len = read_probe(file, start, &mut bytes[..(offset - start) as usize])?;
+    Ok(fingerprint(offset, &bytes[..len]))
+}
+
+fn read_probe(file: &mut File, start: u64, bytes: &mut [u8]) -> Result<usize, String> {
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut len = 0;
+    while len < bytes.len() {
+        match file.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(len)
+}
+fn fingerprint(offset: u64, bytes: &[u8]) -> String {
+    let start = offset.saturating_sub(128);
     let mut hash = 0xcbf29ce484222325_u64;
-    for byte in bytes {
+    for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    Ok(format!("{start}:{offset}:{hash:016x}"))
+    format!("{start}:{offset}:{hash:016x}")
 }
 
-fn normal_encoding(label: Option<&str>, prefix: &[u8]) -> Result<(&'static str, usize), String> {
+pub(crate) fn normal_encoding(
+    label: Option<&str>,
+    prefix: &[u8],
+) -> Result<(&'static str, usize), String> {
     let bom = if prefix.starts_with(&[0xff, 0xfe]) {
         ("UTF-16 LE", 2)
     } else if prefix.starts_with(&[0xfe, 0xff]) {
@@ -844,7 +888,7 @@ fn normal_encoding(label: Option<&str>, prefix: &[u8]) -> Result<(&'static str, 
     Ok((encoding, skip))
 }
 
-fn legacy_encoding(encoding: &str) -> &'static encoding_rs::Encoding {
+pub(crate) fn legacy_encoding(encoding: &str) -> &'static encoding_rs::Encoding {
     match encoding {
         "Big5" => BIG5,
         "Shift_JIS" => SHIFT_JIS,
@@ -886,6 +930,85 @@ fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     }
 }
 
+pub(crate) fn complete_length(bytes: &[u8], encoding: &str) -> usize {
+    match encoding {
+        "UTF-8" | "UTF-8 BOM" => complete_utf8_prefix(bytes),
+        "UTF-16 LE" | "UTF-16 BE" => {
+            let len = bytes.len() & !1;
+            if len >= 2 {
+                let pair = [bytes[len - 2], bytes[len - 1]];
+                let unit = if encoding == "UTF-16 LE" {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                };
+                if (0xd800..=0xdbff).contains(&unit) {
+                    return len - 2;
+                }
+            }
+            len
+        }
+        "Windows-1252" => bytes.len(),
+        _ => {
+            let mut pos = bytes.iter().rposition(|&b| b < 0x40).map_or(0, |i| i + 1);
+            while pos < bytes.len() {
+                let next = pos + legacy_character_length(bytes[pos], encoding);
+                if next > bytes.len() {
+                    break;
+                }
+                pos = next;
+            }
+            pos
+        }
+    }
+}
+
+pub(crate) fn decode_page(
+    bytes: Vec<u8>,
+    encoding: &str,
+    incomplete: bool,
+    warning: &mut Option<String>,
+) -> String {
+    match encoding {
+        "UTF-8" | "UTF-8 BOM" => {
+            if incomplete {
+                *warning = Some("读取边界包含未完成的字符，下次读取将继续处理".into());
+            }
+            String::from_utf8(bytes).unwrap_or_else(|error| {
+                *warning = Some("内容包含无效 UTF-8 字节，请选择正确编码".into());
+                String::from_utf8_lossy(error.as_bytes()).into_owned()
+            })
+        }
+        "UTF-16 LE" | "UTF-16 BE" => {
+            if incomplete {
+                *warning = Some("读取边界包含未完成的 UTF-16 字符，下次读取将继续处理".into());
+            }
+            let units = bytes.chunks_exact(2).map(|p| {
+                if encoding == "UTF-16 LE" {
+                    u16::from_le_bytes([p[0], p[1]])
+                } else {
+                    u16::from_be_bytes([p[0], p[1]])
+                }
+            });
+            char::decode_utf16(units)
+                .map(|ch| {
+                    ch.unwrap_or_else(|_| {
+                        *warning = Some("内容包含无效 UTF-16 序列".into());
+                        char::REPLACEMENT_CHARACTER
+                    })
+                })
+                .collect()
+        }
+        _ => {
+            let (text, errors) = legacy_encoding(encoding).decode_without_bom_handling(&bytes);
+            if errors {
+                *warning = Some(format!("内容包含无效 {encoding} 字节，请检查编码"));
+            }
+            text.into_owned()
+        }
+    }
+}
+
 pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String> {
     let mut file = File::open(&request.path).map_err(|error| format!("读取文件失败：{error}"))?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
@@ -918,7 +1041,9 @@ pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String>
     {
         reset = cursor_fingerprint(&mut file, offset.min(size))? != *previous;
     }
-    let prefix = read_range(&mut file, 0, 4)?;
+    let mut prefix = [0; 4];
+    let n = read_probe(&mut file, 0, &mut prefix)?;
+    let prefix = &prefix[..n];
     let (encoding, bom_length) = normal_encoding(request.encoding.as_deref(), &prefix)?;
     let mut start = if request.tail {
         size.saturating_sub(limit as u64)
@@ -934,7 +1059,9 @@ pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String>
         if (start - base) % 2 != 0 {
             start = (start + 1).min(size);
         }
-        let next = read_range(&mut file, start, 2)?;
+        let mut next = [0; 2];
+        let n = read_probe(&mut file, start, &mut next)?;
+        let next = &next[..n];
         if next.len() == 2 {
             let unit = if encoding == "UTF-16 LE" {
                 u16::from_le_bytes([next[0], next[1]])
@@ -947,7 +1074,9 @@ pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String>
         }
     } else if encoding.starts_with("UTF-8") {
         if start > bom_length as u64 {
-            let next = read_range(&mut file, start, 4)?;
+            let mut next = [0; 4];
+            let n = read_probe(&mut file, start, &mut next)?;
+            let next = &next[..n];
             start += next
                 .iter()
                 .take_while(|byte| (**byte & 0xc0) == 0x80)
@@ -980,67 +1109,16 @@ pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String>
         }
     }
     let mut bytes = read_range(&mut file, start, limit)?;
-    let text = if encoding.starts_with("UTF-8") {
-        let complete = complete_utf8_prefix(&bytes);
-        if complete != bytes.len() {
-            bytes.truncate(complete);
-            warning = Some("读取边界包含未完成的字符，下次读取将继续处理".into());
-        }
-        if std::str::from_utf8(&bytes).is_err() {
-            warning = Some("内容包含无效 UTF-8 字节，请选择正确编码".into());
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else if encoding.starts_with("UTF-16") {
-        // Keep odd final bytes pending: the writer may still be appending a code unit.
-        if bytes.len() % 2 != 0 {
-            warning = Some("读取边界包含未完成的 UTF-16 字符，下次读取将继续处理".into());
-        }
-        bytes.truncate(bytes.len() / 2 * 2);
-        let little = encoding == "UTF-16 LE";
-        let mut units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| {
-                if little {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                }
-            })
-            .collect();
-        if units
-            .last()
-            .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
-        {
-            units.pop();
-            bytes.truncate(bytes.len().saturating_sub(2));
-            warning = Some("读取边界包含未完成的 UTF-16 字符，下次读取将继续处理".into());
-        }
-        match String::from_utf16(&units) {
-            Ok(text) => text,
-            Err(_) => {
-                warning = Some("内容包含无效 UTF-16 序列".into());
-                String::from_utf16_lossy(&units)
-            }
-        }
+    let length = complete_length(&bytes, encoding);
+    let incomplete = length != bytes.len();
+    bytes.truncate(length);
+    let next_offset = start + length as u64;
+    let fingerprint = if length >= 128 {
+        fingerprint(next_offset, &bytes[length - 128..])
     } else {
-        let codec = legacy_encoding(encoding);
-        let mut position = 0;
-        while position < bytes.len() {
-            let length = legacy_character_length(bytes[position], encoding);
-            if position + length > bytes.len() {
-                bytes.truncate(position);
-                break;
-            }
-            position += length;
-        }
-        let (text, errors) = codec.decode_without_bom_handling(&bytes);
-        if errors {
-            warning = Some(format!("内容包含无效 {encoding} 字节，请检查编码"));
-        }
-        text.into_owned()
+        cursor_fingerprint(&mut file, next_offset)?
     };
-    let next_offset = start + bytes.len() as u64;
-    let fingerprint = cursor_fingerprint(&mut file, next_offset)?;
+    let text = decode_page(bytes, encoding, incomplete, &mut warning);
     Ok(FileChunk {
         text,
         start_offset: start,
@@ -1050,7 +1128,7 @@ pub(crate) fn read_chunk(request: ReadChunkRequest) -> Result<FileChunk, String>
         revision,
         fingerprint,
         reset,
-        has_more: next_offset < size && !bytes.is_empty(),
+        has_more: next_offset < size && length != 0,
         encoding: encoding.into(),
         warning,
     })

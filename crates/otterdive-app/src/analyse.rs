@@ -13,9 +13,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Default)]
 pub struct AnalyseService {
-    engine: Arc<AnalyseEngine>,
+    engine: AnalyseEngine,
+    latest: Mutex<Option<Arc<CachedRun>>>,
+    pre_cancelled: Mutex<std::collections::VecDeque<u64>>,
     active_runs: Mutex<HashMap<u64, CancellationToken>>,
-    result_batches: Mutex<HashMap<String, Vec<AnalyseLineDto>>>,
+    result_batches: Mutex<HashMap<String, Arc<AnalyseRunOutput>>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SourceRevision {
+    Buffer(String),
+    File {
+        path: String,
+        revision: String,
+        encoding: Option<String>,
+    },
+}
+struct CachedRun {
+    source: SourceRevision,
+    patterns: Vec<AnalysePattern>,
+    output: Arc<AnalyseRunOutput>,
 }
 
 const RESULT_CHUNK_LINES: usize = 2_000;
@@ -23,11 +40,39 @@ const MAX_RESULT_CHUNK_LINES: usize = 10_000;
 const MAX_ANALYSE_FILE_BYTES: u64 = otterdive_core::fs::MAX_FULL_TEXT_BYTES;
 
 impl AnalyseService {
+    fn cancel_run(&self, run_id: u64) -> bool {
+        let Ok(active_runs) = self.active_runs.lock() else {
+            return false;
+        };
+        let Some(cancel) = active_runs.get(&run_id) else {
+            if let Ok(mut queue) = self.pre_cancelled.lock() {
+                if !queue.contains(&run_id) {
+                    queue.push_back(run_id);
+                }
+                if queue.len() > 256 {
+                    queue.pop_front();
+                }
+            }
+            return false;
+        };
+        cancel.cancel();
+        true
+    }
+
     fn register_run(&self, run_id: u64, cancel: CancellationToken) -> Result<(), String> {
-        self.active_runs
+        let mut active = self
+            .active_runs
             .lock()
-            .map_err(|_| "Analyse cancellation state is unavailable".to_owned())?
-            .insert(run_id, cancel);
+            .map_err(|_| "Analyse cancellation state is unavailable")?;
+        let mut queue = self
+            .pre_cancelled
+            .lock()
+            .map_err(|_| "Analyse cancellation state is unavailable")?;
+        if let Some(i) = queue.iter().position(|id| *id == run_id) {
+            queue.remove(i);
+            cancel.cancel();
+        }
+        active.insert(run_id, cancel);
         Ok(())
     }
 
@@ -39,21 +84,49 @@ impl AnalyseService {
 
     pub(crate) fn package_result(
         &self,
-        mut result: AnalyseResultDto,
+        output: Arc<AnalyseRunOutput>,
     ) -> Result<AnalyseResultDto, String> {
+        let result = &output.result;
         if result.lines.iter().any(|line| line.text.len() > 256 * 1024) {
             return Err("Analyse 单条结果超过 256 KiB 安全显示上限；结果未被截成局部分析，请缩小 Pattern 范围".into());
         }
-        result.total_lines = result.lines.len();
-        if result.lines.len() <= RESULT_CHUNK_LINES {
+        let mut result = AnalyseResultDto {
+            run_id: result.run_id,
+            document_id: result.document_id,
+            document_revision: result.document_revision,
+            pattern_revision: result.pattern_revision,
+            total_matches: result.total_matches,
+            total_lines: result.lines.len(),
+            lines: result
+                .lines
+                .iter()
+                .take(RESULT_CHUNK_LINES)
+                .cloned()
+                .map(Into::into)
+                .collect(),
+            pattern_hits: output
+                .pattern_results
+                .iter()
+                .map(|p| AnalysePatternHitsDto {
+                    pattern_id: p.pattern_id,
+                    hits: p.matches.len(),
+                })
+                .collect(),
+            pattern_errors: result
+                .pattern_errors
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
+            result_token: None,
+        };
+        if result.total_lines <= RESULT_CHUNK_LINES {
             return Ok(result);
         }
         let token = format!(
             "{}:{}:{}:{}",
             result.document_id, result.run_id, result.document_revision, result.pattern_revision
         );
-        let all_lines = std::mem::take(&mut result.lines);
-        result.lines = all_lines[..RESULT_CHUNK_LINES].to_vec();
         let mut batches = self
             .result_batches
             .lock()
@@ -61,7 +134,7 @@ impl AnalyseService {
         // The UI exposes one active Analyse result. A newer packaged result makes
         // every older batch stale, so discard it instead of retaining an orphan.
         batches.clear();
-        batches.insert(token.clone(), all_lines);
+        batches.insert(token.clone(), output);
         result.result_token = Some(token);
         Ok(result)
     }
@@ -77,10 +150,11 @@ impl AnalyseService {
         let Some(lines) = batches.get(&request.result_token) else {
             return Err("Analyse result batch has expired".to_owned());
         };
+        let lines = &lines.result.lines;
         let offset = request.offset.min(lines.len());
         let limit = request.limit.clamp(1, MAX_RESULT_CHUNK_LINES);
         let end = offset.saturating_add(limit).min(lines.len());
-        let chunk = lines[offset..end].to_vec();
+        let chunk = lines[offset..end].iter().cloned().map(Into::into).collect();
         let done = end >= lines.len();
         if done {
             batches.remove(&request.result_token);
@@ -263,59 +337,54 @@ pub struct AnalysePatternErrorDto {
 #[tauri::command]
 pub async fn run_analyse(
     request: AnalyseRunRequest,
-    service: tauri::State<'_, AnalyseService>,
+    service: tauri::State<'_, Arc<AnalyseService>>,
 ) -> Result<AnalyseResultDto, String> {
     let run_id = request.run_id;
-    let engine = Arc::clone(&service.engine);
+    let worker = Arc::clone(service.inner());
     let cancel = CancellationToken::new();
     service.register_run(run_id, cancel.clone())?;
     let task =
-        tauri::async_runtime::spawn_blocking(move || execute(request, &engine, &cancel)).await;
+        tauri::async_runtime::spawn_blocking(move || execute(request, &worker, &cancel, None))
+            .await;
     service.finish_run(run_id);
-    let result = task.map_err(|error| format!("Analyse task failed: {error}"))??;
-    service.package_result(result)
+    task.map_err(|error| format!("Analyse task failed: {error}"))?
 }
 
 #[tauri::command]
 pub async fn run_analyse_path(
     request: AnalysePathRunRequest,
-    service: tauri::State<'_, AnalyseService>,
+    service: tauri::State<'_, Arc<AnalyseService>>,
 ) -> Result<AnalyseResultDto, String> {
     let run_id = request.run_id;
-    let engine = Arc::clone(&service.engine);
+    let worker = Arc::clone(service.inner());
     let cancel = CancellationToken::new();
     service.register_run(run_id, cancel.clone())?;
     let task =
-        tauri::async_runtime::spawn_blocking(move || execute_path(request, &engine, &cancel)).await;
+        tauri::async_runtime::spawn_blocking(move || execute_path(request, &worker, &cancel)).await;
     service.finish_run(run_id);
-    let result = task.map_err(|error| format!("Analyse path task failed: {error}"))??;
-    service.package_result(result)
+    task.map_err(|error| format!("Analyse path task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn cancel_analyse(run_id: u64, service: tauri::State<'_, AnalyseService>) -> bool {
-    let Ok(active_runs) = service.active_runs.lock() else {
-        return false;
-    };
-    let Some(cancel) = active_runs.get(&run_id) else {
-        return false;
-    };
-    cancel.cancel();
-    true
+pub fn cancel_analyse(run_id: u64, service: tauri::State<'_, Arc<AnalyseService>>) -> bool {
+    service.cancel_run(run_id)
 }
 
 #[tauri::command]
-pub fn read_analyse_result_chunk(
+pub async fn read_analyse_result_chunk(
     request: AnalyseResultChunkRequest,
-    service: tauri::State<'_, AnalyseService>,
+    service: tauri::State<'_, Arc<AnalyseService>>,
 ) -> Result<AnalyseResultChunkDto, String> {
-    service.read_result_chunk(request)
+    let service = Arc::clone(service.inner());
+    tauri::async_runtime::spawn_blocking(move || service.read_result_chunk(request))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn release_analyse_result(
     result_token: String,
-    service: tauri::State<'_, AnalyseService>,
+    service: tauri::State<'_, Arc<AnalyseService>>,
 ) -> bool {
     service
         .result_batches
@@ -356,7 +425,15 @@ pub fn write_analyse_profile(request: AnalyseProfileWriteRequest) -> Result<Stri
 }
 
 #[tauri::command]
-pub fn find_analyse_result(
+pub async fn find_analyse_result(
+    request: AnalyseResultFindRequest,
+) -> Result<Vec<AnalyseResultFindMatchDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || find_analyse_result_blocking(request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn find_analyse_result_blocking(
     request: AnalyseResultFindRequest,
 ) -> Result<Vec<AnalyseResultFindMatchDto>, String> {
     let pattern = AnalysePattern {
@@ -390,7 +467,13 @@ pub fn find_analyse_result(
 }
 
 #[tauri::command]
-pub fn serialize_analyse_rtf(request: AnalyseRtfRequest) -> Result<String, String> {
+pub async fn serialize_analyse_rtf(request: AnalyseRtfRequest) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || serialize_analyse_rtf_blocking(request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn serialize_analyse_rtf_blocking(request: AnalyseRtfRequest) -> Result<String, String> {
     let lines = analyse_lines_to_merged(request.lines)?;
     Ok(write_result_rtf(
         &lines,
@@ -400,7 +483,13 @@ pub fn serialize_analyse_rtf(request: AnalyseRtfRequest) -> Result<String, Strin
 }
 
 #[tauri::command]
-pub fn serialize_analyse_html(request: AnalyseRtfRequest) -> Result<String, String> {
+pub async fn serialize_analyse_html(request: AnalyseRtfRequest) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || serialize_analyse_html_blocking(request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn serialize_analyse_html_blocking(request: AnalyseRtfRequest) -> Result<String, String> {
     let lines = analyse_lines_to_merged(request.lines)?;
     Ok(write_result_html(
         &lines,
@@ -444,7 +533,7 @@ fn analyse_lines_to_merged(lines: Vec<AnalyseLineDto>) -> Result<Vec<MergedLineR
 
 pub(crate) fn execute_path(
     request: AnalysePathRunRequest,
-    engine: &AnalyseEngine,
+    service: &AnalyseService,
     cancel: &CancellationToken,
 ) -> Result<AnalyseResultDto, String> {
     let path = PathBuf::from(&request.path);
@@ -472,6 +561,52 @@ pub(crate) fn execute_path(
     if cancel.is_cancelled() {
         return Err("Analyse run was cancelled".to_owned());
     }
+    let source = request
+        .expected_disk_revision
+        .as_ref()
+        .map(|revision| SourceRevision::File {
+            path: request.path.clone(),
+            revision: revision.clone(),
+            encoding: request.encoding.clone(),
+        });
+    if let Some(source) = source.as_ref() {
+        let latest = service.latest.lock().map_err(|e| e.to_string())?.clone();
+        if let Some(cached) = latest.filter(|entry| {
+            &entry.source == source
+                && entry.output.result.document_id == request.document_id
+                && entry.output.result.document_revision == request.document_revision
+        }) && let Ok(patterns) = request
+            .patterns
+            .iter()
+            .cloned()
+            .map(AnalysePattern::try_from)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            let old: HashMap<_, _> = cached.patterns.iter().map(|p| (p.id, p)).collect();
+            let unchanged = patterns
+                .iter()
+                .filter(|p| p.enabled)
+                .all(|p| old.get(&p.id).is_some_and(|q| same_search(p, q)));
+            if unchanged
+                && let Some(output) = service
+                    .engine
+                    .restyle_cached(
+                        &cached.output,
+                        &patterns,
+                        request.run_id,
+                        request.pattern_revision,
+                        cancel,
+                    )
+                    .map_err(|e| e.to_string())?
+            {
+                crate::file_revision::ensure_revision(
+                    &path,
+                    request.expected_disk_revision.as_deref().unwrap(),
+                )?;
+                return store_output(service, source.clone(), patterns, output);
+            }
+        }
+    }
     let decoded = otterdive_core::fs::read_text_cancellable(
         &path,
         request.encoding.as_deref().map(crate::app::parse_encoding),
@@ -496,35 +631,100 @@ pub(crate) fn execute_path(
             text: decoded.text,
             patterns: request.patterns,
         },
-        engine,
+        service,
         cancel,
+        source,
     )
 }
 
 fn execute(
     request: AnalyseRunRequest,
-    engine: &AnalyseEngine,
+    service: &AnalyseService,
     cancel: &CancellationToken,
+    source: Option<SourceRevision>,
 ) -> Result<AnalyseResultDto, String> {
     let patterns = request
         .patterns
         .into_iter()
         .map(AnalysePattern::try_from)
         .collect::<Result<Vec<_>, _>>()?;
-    let output = engine
-        .run_with_pattern_results(
-            AnalyseRunInput {
-                run_id: request.run_id,
-                document_id: request.document_id,
-                document_revision: request.document_revision,
-                pattern_revision: request.pattern_revision,
-                text: &request.text,
-                patterns: &patterns,
-            },
-            cancel,
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(output.into())
+    let input = AnalyseRunInput {
+        run_id: request.run_id,
+        document_id: request.document_id,
+        document_revision: request.document_revision,
+        pattern_revision: request.pattern_revision,
+        text: &request.text,
+        patterns: &patterns,
+    };
+    let latest = service.latest.lock().map_err(|e| e.to_string())?.clone();
+    let previous = latest.as_ref().filter(|entry| {
+        entry.output.result.document_id == input.document_id
+            && entry.output.result.document_revision == input.document_revision
+            && match (&source, &entry.source) {
+                (Some(expected), actual) => expected == actual,
+                (None, SourceRevision::Buffer(text)) => text == &request.text,
+                _ => false,
+            }
+    });
+    let output = if let Some(previous) = previous {
+        let old: HashMap<_, _> = previous.patterns.iter().map(|p| (p.id, p)).collect();
+        let revisions: HashMap<_, _> = previous
+            .output
+            .pattern_results
+            .iter()
+            .map(|p| (p.pattern_id, p.search_revision))
+            .collect();
+        let revisions = patterns
+            .iter()
+            .map(|p| {
+                let old_revision = revisions.get(&p.id).copied().unwrap_or(0);
+                let unchanged = old.get(&p.id).is_some_and(|q| same_search(q, p));
+                (
+                    p.id,
+                    if unchanged {
+                        old_revision
+                    } else {
+                        old_revision.wrapping_add(1)
+                    },
+                )
+            })
+            .collect();
+        service
+            .engine
+            .run_incremental(input, &previous.output, &revisions, cancel)
+    } else {
+        service.engine.run_with_pattern_results(input, cancel)
+    }
+    .map_err(|e| e.to_string())?;
+    store_output(
+        service,
+        source.unwrap_or_else(|| SourceRevision::Buffer(request.text)),
+        patterns,
+        output,
+    )
+}
+
+fn same_search(p: &AnalysePattern, q: &AnalysePattern) -> bool {
+    q.search_type == p.search_type
+        && q.match_case == p.match_case
+        && q.whole_word == p.whole_word
+        && q.search_text == p.search_text
+}
+
+fn store_output(
+    service: &AnalyseService,
+    source: SourceRevision,
+    patterns: Vec<AnalysePattern>,
+    output: AnalyseRunOutput,
+) -> Result<AnalyseResultDto, String> {
+    let output = Arc::new(output);
+    let dto = service.package_result(output.clone())?;
+    *service.latest.lock().map_err(|e| e.to_string())? = Some(Arc::new(CachedRun {
+        source,
+        patterns,
+        output,
+    }));
+    Ok(dto)
 }
 
 impl TryFrom<AnalysePatternDto> for AnalysePattern {
@@ -581,37 +781,6 @@ impl From<AnalysePattern> for AnalysePatternDto {
             background: value.background.to_hex(),
             comment: value.comment,
             group: value.group,
-        }
-    }
-}
-
-impl From<AnalyseRunOutput> for AnalyseResultDto {
-    fn from(value: AnalyseRunOutput) -> Self {
-        let AnalyseRunOutput {
-            result,
-            pattern_results,
-        } = value;
-        Self {
-            run_id: result.run_id,
-            document_id: result.document_id,
-            document_revision: result.document_revision,
-            pattern_revision: result.pattern_revision,
-            lines: result.lines.into_iter().map(AnalyseLineDto::from).collect(),
-            total_matches: result.total_matches,
-            pattern_hits: pattern_results
-                .into_iter()
-                .map(|pattern_result| AnalysePatternHitsDto {
-                    pattern_id: pattern_result.pattern_id,
-                    hits: pattern_result.matches.len(),
-                })
-                .collect(),
-            pattern_errors: result
-                .pattern_errors
-                .into_iter()
-                .map(AnalysePatternErrorDto::from)
-                .collect(),
-            total_lines: 0,
-            result_token: None,
         }
     }
 }
@@ -719,6 +888,57 @@ mod tests {
     }
 
     #[test]
+    fn cached_service_reuses_positions_and_invalidates_reused_buffer_revisions() {
+        let service = AnalyseService::default();
+        let run = |text: &str, needle: &str, bold: bool| {
+            let mut p = pattern(needle, "normal");
+            p.bold = bold;
+            execute(
+                AnalyseRunRequest {
+                    run_id: 1,
+                    document_id: 3,
+                    document_revision: 7,
+                    pattern_revision: 1,
+                    text: text.into(),
+                    patterns: vec![p],
+                },
+                &service,
+                &CancellationToken::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let latest = || service.latest.lock().unwrap().as_ref().unwrap().clone();
+        run("cat dog dog", "cat", true);
+        let initial = latest();
+        assert_eq!(run("cat dog dog", "cat", false).total_matches, 1);
+        assert!(Arc::ptr_eq(
+            &initial.output.line_index,
+            &latest().output.line_index
+        ));
+        assert_eq!(run("cat dog dog", "dog", false).total_matches, 2);
+        assert_eq!(run("other", "dog", false).total_matches, 0);
+        assert!(!Arc::ptr_eq(
+            &initial.output.line_index,
+            &latest().output.line_index
+        ));
+    }
+
+    #[test]
+    fn early_analyse_cancel_is_consumed_once() {
+        let service = AnalyseService::default();
+        assert!(!service.cancel_run(17));
+        let first = CancellationToken::new();
+        service.register_run(17, first.clone()).unwrap();
+        assert!(first.is_cancelled());
+        let next = CancellationToken::new();
+        service.register_run(17, next.clone()).unwrap();
+        assert!(!next.is_cancelled());
+        assert!(service.cancel_run(17));
+        assert!(next.is_cancelled());
+    }
+
+    #[test]
     fn request_executes_regex_and_maps_result_dto() {
         let result = execute(
             AnalyseRunRequest {
@@ -729,8 +949,9 @@ mod tests {
                 text: "ERROR wlan0".to_owned(),
                 patterns: vec![pattern(r"(?<=ERROR )wlan0", "regex")],
             },
-            &AnalyseEngine::default(),
+            &AnalyseService::default(),
             &CancellationToken::new(),
+            None,
         )
         .unwrap();
 
@@ -784,7 +1005,7 @@ mod tests {
 
     #[test]
     fn result_find_uses_the_same_functional_matcher() {
-        let matches = find_analyse_result(AnalyseResultFindRequest {
+        let matches = find_analyse_result_blocking(AnalyseResultFindRequest {
             text: "INFO one\nERROR wlan0".to_owned(),
             query: r"(?<=ERROR )wlan\d".to_owned(),
             search_type: "regex".to_owned(),
@@ -801,7 +1022,7 @@ mod tests {
 
     #[test]
     fn rtf_command_keeps_logical_text_and_style() {
-        let rtf = serialize_analyse_rtf(AnalyseRtfRequest {
+        let rtf = serialize_analyse_rtf_blocking(AnalyseRtfRequest {
             lines: vec![AnalyseLineDto {
                 source_line: 2,
                 text: "错误".to_owned(),
@@ -830,7 +1051,7 @@ mod tests {
 
     #[test]
     fn html_command_keeps_logical_text_and_style() {
-        let html = serialize_analyse_html(AnalyseRtfRequest {
+        let html = serialize_analyse_html_blocking(AnalyseRtfRequest {
             lines: vec![AnalyseLineDto {
                 source_line: 2,
                 text: "错误 <x>".to_owned(),
@@ -882,7 +1103,7 @@ mod tests {
                 expected_file_size: file_size,
                 patterns: vec![pattern("ERROR", "normal")],
             },
-            &AnalyseEngine::default(),
+            &AnalyseService::default(),
             &CancellationToken::new(),
         )
         .unwrap();
@@ -923,7 +1144,7 @@ mod tests {
         };
         let result = execute_path(
             request,
-            &AnalyseEngine::default(),
+            &AnalyseService::default(),
             &CancellationToken::new(),
         )
         .unwrap();
@@ -937,6 +1158,52 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn cached_disk_runs_restyle_and_reenable_patterns_at_the_same_revision() {
+        let path =
+            std::env::temp_dir().join(format!("otter-cached-style-{}.txt", std::process::id()));
+        fs::write(&path, "hello cat\ncat dog").unwrap();
+        let mut request = AnalysePathRunRequest {
+            run_id: 1,
+            document_id: 3,
+            document_revision: 2,
+            pattern_revision: 1,
+            path: path.to_string_lossy().into(),
+            expected_file_size: 17,
+            expected_disk_revision: Some(crate::file_revision::revision(&path).unwrap()),
+            encoding: None,
+            patterns: vec![pattern("cat", "normal")],
+        };
+        let service = AnalyseService::default();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            execute_path(request.clone(), &service, &cancel)
+                .unwrap()
+                .total_matches,
+            2
+        );
+        request.patterns[0].italic = true;
+        let styled = execute_path(request.clone(), &service, &cancel).unwrap();
+        assert!(styled.lines[1].styled_segments.iter().any(|s| s.italic));
+        assert_eq!(styled.lines[1].text, "cat dog");
+        request.patterns[0].enabled = false;
+        assert_eq!(
+            execute_path(request.clone(), &service, &cancel)
+                .unwrap()
+                .total_matches,
+            0
+        );
+        request.patterns[0].enabled = true;
+        request.patterns[0].search_text = "hello".into();
+        assert_eq!(
+            execute_path(request, &service, &cancel)
+                .unwrap()
+                .total_matches,
+            1
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn path_run_rejects_a_stale_file_size() {
         let path = std::env::temp_dir().join(format!(
@@ -960,7 +1227,7 @@ mod tests {
                 expected_file_size: 1,
                 patterns: vec![pattern("ERROR", "normal")],
             },
-            &AnalyseEngine::default(),
+            &AnalyseService::default(),
             &CancellationToken::new(),
         );
         let _ = fs::remove_file(&path);
@@ -989,7 +1256,7 @@ mod tests {
                 expected_file_size: 6,
                 patterns: vec![pattern("ERROR", "normal")],
             },
-            &AnalyseEngine::default(),
+            &AnalyseService::default(),
             &CancellationToken::new(),
         );
         fs::remove_file(path).unwrap();
@@ -999,28 +1266,20 @@ mod tests {
     #[test]
     fn large_results_are_returned_and_released_in_bounded_chunks() {
         let service = AnalyseService::default();
-        let lines = (1..=RESULT_CHUNK_LINES + 1)
-            .map(|source_line| AnalyseLineDto {
-                source_line,
-                text: format!("line {source_line}"),
-                matching_pattern_ids: vec![1],
-                styled_segments: Vec::new(),
-            })
-            .collect();
-        let first = service
-            .package_result(AnalyseResultDto {
+        let first = execute(
+            AnalyseRunRequest {
                 run_id: 1,
                 document_id: 2,
                 document_revision: 3,
                 pattern_revision: 4,
-                lines,
-                total_matches: RESULT_CHUNK_LINES + 1,
-                pattern_hits: Vec::new(),
-                pattern_errors: Vec::new(),
-                total_lines: 0,
-                result_token: None,
-            })
-            .unwrap();
+                text: "line\n".repeat(RESULT_CHUNK_LINES + 1),
+                patterns: vec![pattern("line", "normal")],
+            },
+            &service,
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
         let token = first.result_token.clone().unwrap();
 
         assert_eq!(first.lines.len(), RESULT_CHUNK_LINES);

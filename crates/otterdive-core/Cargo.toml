@@ -6,11 +6,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+memchr.workspace = true
 encoding_rs.workspace = true
 fancy-regex.workspace = true
 regex.workspace = true
+regex-automata = { version = "0.4.14", default-features = false, features = ["dfa-build", "syntax"] }
+regex-syntax = "0.8.11"
 walkdir.workspace = true
-memmap2.workspace = true
 quick-xml.workspace = true
 tempfile = "3"
 
@@ -18,5 +20,6 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

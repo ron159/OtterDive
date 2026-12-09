@@ -82,7 +82,7 @@ fn export_pdf(request: ExportPdfRequest) -> Result<String, String> {
             .and_then(|()| read_and_validate_pdf(&generated_pdf_path, request.heading_count > 0))
         {
             Ok(pdf) => {
-                persist_pdf(&output_path, &pdf)?;
+                persist_pdf(&output_path, pdf, request.heading_count > 0)?;
                 return Ok(browser.label.to_owned());
             }
             Err(error) => failures.push(format!("{}：{error}", browser.label)),
@@ -319,34 +319,52 @@ fn pdf_file_is_complete(path: &Path) -> bool {
     tail[..end].ends_with(b"%%EOF")
 }
 
-fn read_and_validate_pdf(path: &Path, require_outline: bool) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path).map_err(|error| format!("读取生成结果失败：{error}"))?;
+fn read_and_validate_pdf(path: &Path, require_outline: bool) -> Result<File, String> {
+    let metadata = fs::metadata(path).map_err(|e| format!("读取生成结果失败：{e}"))?;
     if metadata.len() > MAX_PDF_BYTES {
         return Err(format!(
             "生成的 PDF 过大（{} 字节），最大支持 {MAX_PDF_BYTES} 字节",
             metadata.len()
         ));
     }
-    let bytes = fs::read(path).map_err(|error| format!("读取生成的 PDF 失败：{error}"))?;
-    validate_pdf_bytes(&bytes, require_outline)?;
-    Ok(bytes)
+    let mut file = File::open(path).map_err(|e| format!("读取生成的 PDF 失败：{e}"))?;
+    scan_pdf(&mut file, require_outline)?;
+    file.rewind()
+        .map_err(|e| format!("读取生成的 PDF 失败：{e}"))?;
+    Ok(file)
 }
 
-fn validate_pdf_bytes(bytes: &[u8], require_outline: bool) -> Result<(), String> {
-    if !bytes.starts_with(b"%PDF-") {
-        return Err("浏览器输出不是有效的 PDF 文件".to_owned());
+fn scan_pdf(mut input: impl Read, require_outline: bool) -> Result<(), String> {
+    let mut signature = [0; 5];
+    if let Err(e) = input.read_exact(&mut signature) {
+        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(format!("读取生成的 PDF 失败：{e}"));
+        }
     }
-    if require_outline && !contains_bytes(bytes, b"/Outlines") {
-        return Err("文档包含标题，但生成的 PDF 没有大纲；请更新 Chromium 浏览器".to_owned());
+    if &signature != b"%PDF-" {
+        return Err("浏览器输出不是有效的 PDF 文件".into());
     }
-    Ok(())
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    if !require_outline {
+        return Ok(());
+    }
+    let mut buffer = vec![0; 64 * 1024 + 8];
+    let mut carry = 0;
+    loop {
+        let n = match input.read(&mut buffer[carry..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("读取生成的 PDF 失败：{e}")),
+        };
+        if n == 0 {
+            return Err("文档包含标题，但生成的 PDF 没有大纲；请更新 Chromium 浏览器".into());
+        }
+        let len = carry + n;
+        if memchr::memmem::find(&buffer[..len], b"/Outlines").is_some() {
+            return Ok(());
+        }
+        carry = len.min(8);
+        buffer.copy_within(len - carry..len, 0);
+    }
 }
 
 fn create_temp_directory() -> Result<TempDirectory, String> {
@@ -371,12 +389,17 @@ fn create_temp_directory() -> Result<TempDirectory, String> {
     Err("无法创建唯一的 PDF 临时目录".to_owned())
 }
 
-fn persist_pdf(output_path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn persist_pdf(output_path: &Path, source: File, require_outline: bool) -> Result<(), String> {
     let parent = output_path
         .parent()
         .ok_or_else(|| "PDF 输出路径缺少父目录".to_owned())?;
     let pending = create_pending_file(parent, output_path.file_name().unwrap_or_default())?;
-    write_existing_file(&pending.path, bytes).map_err(|error| format!("暂存 PDF 失败：{error}"))?;
+    write_existing_file(&pending.path, source)
+        .map_err(|error| format!("暂存 PDF 失败：{error}"))?;
+    // Validate the exact staged bytes before atomic installation, even if the
+    // browser output changed between the original preflight and the copy.
+    let staged = File::open(&pending.path).map_err(|e| format!("暂存 PDF 失败：{e}"))?;
+    scan_pdf(staged, require_outline)?;
     install_pending_file(&pending.path, output_path)?;
     sync_parent_directory(parent);
     Ok(())
@@ -421,9 +444,12 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn write_existing_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_existing_file(path: &Path, source: File) -> std::io::Result<()> {
     let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
-    file.write_all(bytes)?;
+    let len = std::io::copy(&mut source.take(MAX_PDF_BYTES + 1), &mut file)?;
+    if len > MAX_PDF_BYTES {
+        return Err(std::io::Error::other("生成的 PDF 过大"));
+    }
     file.sync_all()
 }
 
@@ -529,7 +555,7 @@ fn unique_nonce() -> String {
 mod tests {
     use super::{
         BrowserCandidate, ExportPdfRequest, MAX_HTML_BYTES, browser_candidate_paths,
-        path_string_to_file_url, pdf_file_is_complete, percent_encode_path, validate_pdf_bytes,
+        path_string_to_file_url, pdf_file_is_complete, percent_encode_path, scan_pdf,
         validate_request,
     };
     use std::ffi::{OsStr, OsString};
@@ -564,11 +590,39 @@ mod tests {
     }
 
     #[test]
+    fn outline_marker_can_cross_a_read_boundary() {
+        let mut bytes = vec![b' '; 64 * 1024 + 15];
+        bytes[..5].copy_from_slice(b"%PDF-");
+        bytes[64 * 1024 + 7..64 * 1024 + 15].copy_from_slice(b"/Outline");
+        bytes.push(b's');
+        scan_pdf(bytes.as_slice(), true).unwrap();
+    }
+
+    #[test]
+    fn interrupted_outline_read_resumes_with_the_partial_marker() {
+        use std::io::{self, Read};
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(0)
+            }
+        }
+        let stream = b"%PDF-1.7\n/Out"
+            .as_slice()
+            .chain(InterruptOnce(true))
+            .chain(b"lines".as_slice());
+        scan_pdf(stream, true).unwrap();
+    }
+
+    #[test]
     fn validates_pdf_signature_and_required_outline() {
-        assert!(validate_pdf_bytes(b"%PDF-1.7\n/Outlines 2 0 R", true).is_ok());
-        assert!(validate_pdf_bytes(b"%PDF-1.7\n1 0 obj", false).is_ok());
-        assert!(validate_pdf_bytes(b"%PDF-1.7\n1 0 obj", true).is_err());
-        assert!(validate_pdf_bytes(b"not a pdf /Outlines", true).is_err());
+        assert!(scan_pdf(&b"%PDF-1.7\n/Outlines 2 0 R"[..], true).is_ok());
+        assert!(scan_pdf(&b"%PDF-1.7\n1 0 obj"[..], false).is_ok());
+        assert!(scan_pdf(&b"%PDF-1.7\n1 0 obj"[..], true).is_err());
+        assert!(scan_pdf(&b"not a pdf /Outlines"[..], true).is_err());
     }
 
     #[test]

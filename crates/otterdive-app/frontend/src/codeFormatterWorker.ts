@@ -33,6 +33,8 @@ const pluginUrls: Record<string, string> = {
 
 const modulePromises = new Map<string, Promise<WebAssembly.Module>>();
 
+const contexts = new Map<string, { tabSize: number; useTabs: boolean; context: ReturnType<typeof createContext> }>();
+
 self.addEventListener("message", async (event: MessageEvent<FormatRequest>) => {
   const request = event.data;
   const response: FormatResponse = { id: request.id };
@@ -40,13 +42,15 @@ self.addEventListener("message", async (event: MessageEvent<FormatRequest>) => {
     const pluginUrl = pluginUrls[request.language];
     if (!pluginUrl) throw new Error(`没有 ${request.language} 对应的格式化插件`);
 
-    const context = createContext({
-      indentWidth: request.tabSize,
-      lineWidth: 100,
-      newLineKind: "lf",
-      useTabs: request.useTabs,
-    });
-    context.addPlugin(await loadPlugin(pluginUrl));
+    const module = await loadPlugin(pluginUrl);
+    let cached = contexts.get(pluginUrl);
+    if (!cached || cached.tabSize !== request.tabSize || cached.useTabs !== request.useTabs) {
+      const context = createContext({ indentWidth: request.tabSize, lineWidth: 100, newLineKind: "lf", useTabs: request.useTabs });
+      context.addPlugin(module);
+      cached = { tabSize: request.tabSize, useTabs: request.useTabs, context };
+      contexts.set(pluginUrl, cached);
+    }
+    const { context } = cached;
     response.text = context.formatText({
       filePath: request.filePath,
       fileText: request.source,

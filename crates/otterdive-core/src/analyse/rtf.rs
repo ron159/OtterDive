@@ -1,23 +1,41 @@
 use super::{EffectiveStyle, MergedLineResult, RgbColor};
+use std::{collections::HashMap, fmt::Write};
 
-pub fn write_result_rtf(lines: &[MergedLineResult], show_line_numbers: bool, font_size: u16) -> String {
+pub fn write_result_rtf(
+    lines: &[MergedLineResult],
+    show_line_numbers: bool,
+    font_size: u16,
+) -> String {
     let mut colors = vec![RgbColor::BLACK, RgbColor::WHITE];
+    let mut indices = HashMap::from([(RgbColor::BLACK, 1), (RgbColor::WHITE, 2)]);
     for segment in lines.iter().flat_map(|line| &line.styled_segments) {
-        push_unique(&mut colors, segment.style.foreground);
-        push_unique(&mut colors, segment.style.background);
+        for color in [segment.style.foreground, segment.style.background] {
+            indices.entry(color).or_insert_with(|| {
+                colors.push(color);
+                colors.len()
+            });
+        }
     }
 
     let mut output = String::from("{\\rtf1\\ansi\\ansicpg65001\\deff0");
+    output.reserve(lines.iter().map(|l| l.text.len()).sum());
     output.push_str("{\\fonttbl{\\f0\\fmodern Consolas;}}");
     output.push_str("{\\colortbl;");
     for color in &colors {
-        output.push_str(&format!(
+        write!(
+            output,
             "\\red{}\\green{}\\blue{};",
             color.red, color.green, color.blue
-        ));
+        )
+        .unwrap();
     }
     output.push('}');
-    output.push_str(&format!("\\f0\\fs{}\\cf1\\highlight2 ", font_size.clamp(8, 72) * 2));
+    write!(
+        output,
+        "\\f0\\fs{}\\cf1\\highlight2 ",
+        font_size.clamp(8, 72) * 2
+    )
+    .unwrap();
 
     let line_digits = lines
         .last()
@@ -25,9 +43,12 @@ pub fn write_result_rtf(lines: &[MergedLineResult], show_line_numbers: bool, fon
         .unwrap_or(1);
     for (line_index, line) in lines.iter().enumerate() {
         if show_line_numbers {
-            write_text(&mut output, &format!("{:>line_digits$}: ", line.source_line));
+            write_text(
+                &mut output,
+                &format!("{:>line_digits$}: ", line.source_line),
+            );
         }
-        write_styled_line(&mut output, line, &colors);
+        write_styled_line(&mut output, line, &indices);
         if line_index + 1 < lines.len() {
             output.push_str("\\line\n");
         }
@@ -36,7 +57,11 @@ pub fn write_result_rtf(lines: &[MergedLineResult], show_line_numbers: bool, fon
     output
 }
 
-fn write_styled_line(output: &mut String, line: &MergedLineResult, colors: &[RgbColor]) {
+fn write_styled_line(
+    output: &mut String,
+    line: &MergedLineResult,
+    colors: &HashMap<RgbColor, usize>,
+) {
     let mut byte_offset = 0usize;
     for segment in &line.styled_segments {
         if segment.start_byte_in_line < byte_offset
@@ -59,7 +84,7 @@ fn write_styled_line(output: &mut String, line: &MergedLineResult, colors: &[Rgb
     write_text(output, &line.text[byte_offset..]);
 }
 
-fn write_style(output: &mut String, style: &EffectiveStyle, colors: &[RgbColor]) {
+fn write_style(output: &mut String, style: &EffectiveStyle, colors: &HashMap<RgbColor, usize>) {
     if style.hidden {
         output.push_str("\\v ");
     }
@@ -72,9 +97,9 @@ fn write_style(output: &mut String, style: &EffectiveStyle, colors: &[RgbColor])
     if style.underline {
         output.push_str("\\ul ");
     }
-    let foreground = color_index(colors, style.foreground);
-    let background = color_index(colors, style.background);
-    output.push_str(&format!("\\cf{foreground}\\highlight{background} "));
+    let foreground = colors[&style.foreground];
+    let background = colors[&style.background];
+    write!(output, "\\cf{foreground}\\highlight{background} ").unwrap();
 }
 
 fn write_text(output: &mut String, text: &str) {
@@ -90,21 +115,11 @@ fn write_text(output: &mut String, text: &str) {
             character if character.is_ascii() => output.push(character),
             character => {
                 for unit in character.encode_utf16(&mut [0; 2]) {
-                    output.push_str(&format!("\\u{}?", *unit as i16));
+                    write!(output, "\\u{}?", *unit as i16).unwrap();
                 }
             }
         }
     }
-}
-
-fn push_unique(colors: &mut Vec<RgbColor>, color: RgbColor) {
-    if !colors.contains(&color) {
-        colors.push(color);
-    }
-}
-
-fn color_index(colors: &[RgbColor], color: RgbColor) -> usize {
-    colors.iter().position(|candidate| *candidate == color).unwrap_or(0) + 1
 }
 
 #[cfg(test)]

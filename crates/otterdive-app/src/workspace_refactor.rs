@@ -100,6 +100,7 @@ struct MovePlan {
     files: BTreeMap<PathBuf, FileSnapshot>,
     directories: BTreeMap<PathBuf, Permissions>,
     changes: Vec<DocumentChange>,
+    change_index: std::collections::HashMap<PathBuf, usize>,
 }
 
 struct CachedPlan {
@@ -492,7 +493,11 @@ fn build_plan(paths: MovePaths) -> Result<MovePlan, String> {
         let snapshot = &files[path];
         let decoded = decode_bytes(&snapshot.bytes);
         if decoded.had_errors
-            || encode_text(&decoded.text, decoded.encoding).map_err(|error| error.to_string())?
+            || !matches!(
+                decoded.encoding,
+                otterdive_core::EncodingKind::Utf8 | otterdive_core::EncodingKind::Utf8Bom
+            ) && encode_text(&decoded.text, decoded.encoding)
+                .map_err(|error| error.to_string())?
                 != snapshot.bytes
         {
             return Err(format!(
@@ -516,7 +521,13 @@ fn build_plan(paths: MovePaths) -> Result<MovePlan, String> {
             });
         }
     }
+    let change_index = changes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.path.clone(), i))
+        .collect();
     Ok(MovePlan {
+        change_index,
         paths,
         markdown_paths,
         source_entries,
@@ -730,11 +741,7 @@ fn rewrite_references(
         return Err("Markdown 引用范围重叠，未移动任何文件".to_owned());
     }
     let count = edits.len();
-    let mut output = text.to_owned();
-    for (range, replacement) in edits.into_iter().rev() {
-        output.replace_range(range, &replacement);
-    }
-    Ok((output, count))
+    Ok((crate::document_delivery::rewrite_spans(text, edits), count))
 }
 
 fn same_permissions(left: &Permissions, right: &Permissions) -> bool {
@@ -826,9 +833,9 @@ fn copy_destination(
         } else {
             let original = &plan.files[&entry.path];
             let bytes = plan
-                .changes
-                .iter()
-                .find(|change| change.path == entry.path)
+                .change_index
+                .get(&entry.path)
+                .map(|&i| &plan.changes[i])
                 .map(|change| &change.bytes)
                 .unwrap_or(&original.bytes);
             if index == 0 {
@@ -892,9 +899,9 @@ fn verify_destination(plan: &MovePlan) -> Result<(), String> {
         }
         if !entry.directory {
             let expected = plan
-                .changes
-                .iter()
-                .find(|change| change.path == original.path)
+                .change_index
+                .get(&original.path)
+                .map(|&i| &plan.changes[i])
                 .map(|change| &change.bytes)
                 .unwrap_or(&plan.files[&original.path].bytes);
             if fs::read(&entry.path).map_err(|error| error.to_string())? != *expected {
@@ -915,12 +922,13 @@ fn destination_can_be_removed(plan: &MovePlan, completed: &BTreeSet<PathBuf>) ->
     if collect_source(&plan.paths.destination, &mut actual).is_err() {
         return false;
     }
+    let originals: std::collections::HashMap<_, _> = plan
+        .source_entries
+        .iter()
+        .map(|e| (relocated(&e.path, &plan.paths), e))
+        .collect();
     actual.iter().all(|entry| {
-        let Some(original) = plan
-            .source_entries
-            .iter()
-            .find(|original| relocated(&original.path, &plan.paths) == entry.path)
-        else {
+        let Some(original) = originals.get(&entry.path) else {
             return false;
         };
         if original.directory != entry.directory {
@@ -930,9 +938,9 @@ fn destination_can_be_removed(plan: &MovePlan, completed: &BTreeSet<PathBuf>) ->
             return true;
         }
         let expected = plan
-            .changes
-            .iter()
-            .find(|change| change.path == original.path)
+            .change_index
+            .get(&original.path)
+            .map(|&i| &plan.changes[i])
             .map(|change| &change.bytes)
             .unwrap_or(&plan.files[&original.path].bytes);
         fs::read(&entry.path).is_ok_and(|bytes| {
@@ -1042,9 +1050,9 @@ fn commit_plan(
         for (path, backup) in &replaced {
             verify_file(backup, &plan.files[path])?;
             let expected = plan
-                .changes
-                .iter()
-                .find(|change| &change.path == path)
+                .change_index
+                .get(path)
+                .map(|&i| &plan.changes[i])
                 .unwrap();
             if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
                 || fs::read(path).map_err(|error| error.to_string())? != expected.bytes
@@ -1060,9 +1068,9 @@ fn commit_plan(
         for (index, (path, backup)) in replaced.iter().enumerate().rev() {
             if fs::symlink_metadata(path).is_ok() {
                 let expected = &plan
-                    .changes
-                    .iter()
-                    .find(|change| &change.path == path)
+                    .change_index
+                    .get(path)
+                    .map(|&i| &plan.changes[i])
                     .unwrap()
                     .bytes;
                 let own_bytes = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())

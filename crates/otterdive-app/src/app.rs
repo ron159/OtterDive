@@ -585,7 +585,7 @@ struct ReplaceState {
     undo: Option<(String, otterdive_core::fs::ReplaceBatch)>,
 }
 #[derive(Default)]
-struct ReplaceService(Arc<Mutex<ReplaceState>>);
+struct ReplaceService(Arc<Mutex<ReplaceState>>, Arc<Mutex<()>>);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -712,12 +712,13 @@ pub fn run() {
                 .join("otterdive.db");
             let store = SessionStore::new(database_path);
             store.initialize().map_err(std::io::Error::other)?;
-            app.manage(store);
+            app.manage(Arc::new(store));
             app.manage(std::sync::Arc::new(
                 crate::paged_document::PagedDocumentService::default(),
             ));
-            app.manage(AnalyseService::default());
+            app.manage(Arc::new(AnalyseService::default()));
             app.manage(ReplaceService::default());
+            app.manage(crate::workbench::WorkbenchStore::default());
             app.manage(crate::stream_search::SearchService::default());
             Ok(())
         })
@@ -823,13 +824,24 @@ pub fn run() {
 }
 
 #[tauri::command]
-fn load_session(store: tauri::State<'_, SessionStore>) -> Result<Option<String>, String> {
-    store.load()
+async fn load_session(
+    store: tauri::State<'_, Arc<SessionStore>>,
+) -> Result<Option<String>, String> {
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.load())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn save_session(snapshot: String, store: tauri::State<'_, SessionStore>) -> Result<(), String> {
-    store.save(&snapshot)
+async fn save_session(
+    snapshot: String,
+    store: tauri::State<'_, Arc<SessionStore>>,
+) -> Result<(), String> {
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.save(&snapshot))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -914,6 +926,9 @@ async fn save_document(request: SaveRequest) -> Result<DocumentDto, String> {
                     .zip(fs::canonicalize(&path).ok())
                     .is_some_and(|(source, destination)| source == destination)
         });
+        if let Some(expected) = &request.expected_revision {
+            crate::file_revision::ensure_revision(&path, expected)?;
+        }
         if overwrites_source && path.exists() {
             let bytes = fs::read(&path).map_err(|error| format!("读取原文件失败：{error}"))?;
             let decoded = match request.source_encoding.as_deref() {
@@ -931,7 +946,11 @@ async fn save_document(request: SaveRequest) -> Result<DocumentDto, String> {
         let mut doc = Document::untitled(1);
         doc.meta.encoding = parse_encoding(&request.encoding);
         doc.meta.line_ending = parse_line_ending(&request.line_ending);
-        doc.set_text(normalize_line_endings(&request.text, doc.meta.line_ending));
+        let text = match normalize_line_endings(&request.text, doc.meta.line_ending) {
+            std::borrow::Cow::Borrowed(_) => request.text,
+            std::borrow::Cow::Owned(s) => s,
+        };
+        doc.set_text(text);
         if let Some(expected) = &request.expected_revision {
             crate::file_revision::ensure_revision(&path, expected)?;
         }
@@ -1215,10 +1234,12 @@ async fn apply_workspace_replace(
     request: ApplyReplaceRequest,
     service: tauri::State<'_, ReplaceService>,
 ) -> Result<ReplaceApplyDto, String> {
+    let operation = service.1.clone();
     let service = service.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _serial = operation.lock().map_err(|_| "替换服务不可用")?;
         let mut state = service.lock().map_err(|_| "替换服务不可用")?;
-        let (id, items) = state.preview.as_ref().ok_or("预览已失效，请重新预览")?;
+        let (id, _) = state.preview.as_ref().ok_or("预览已失效，请重新预览")?;
         if id != &request.preview_id {
             return Err("预览已失效，请重新预览".to_owned());
         }
@@ -1230,8 +1251,19 @@ async fn apply_workspace_replace(
                 match_ids: selection.match_ids,
             })
             .collect::<Vec<_>>();
-        let batch = otterdive_core::fs::apply_selected_directory_replace(items, &selections)
-            .map_err(|error| error.to_string())?;
+        let (id, items) = state.preview.take().unwrap();
+        drop(state);
+        let result = otterdive_core::fs::apply_selected_directory_replace(&items, &selections);
+        let mut state = service.lock().map_err(|_| "替换服务不可用")?;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(e) => {
+                if state.preview.is_none() {
+                    state.preview = Some((id, items));
+                }
+                return Err(e.to_string());
+            }
+        };
         state.next_id += 1;
         let batch_id = format!("batch-{}", state.next_id);
         let dto = ReplaceApplyDto {
@@ -1244,7 +1276,6 @@ async fn apply_workspace_replace(
         if !batch.files.is_empty() {
             state.undo = Some((batch_id, batch));
         }
-        state.preview = None;
         Ok(dto)
     })
     .await
@@ -1256,14 +1287,18 @@ async fn undo_workspace_replace(
     batch_id: String,
     service: tauri::State<'_, ReplaceService>,
 ) -> Result<ReplaceApplyDto, String> {
+    let operation = service.1.clone();
     let service = service.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _serial = operation.lock().map_err(|_| "替换服务不可用")?;
         let mut state = service.lock().map_err(|_| "替换服务不可用")?;
-        let (id, batch) = state.undo.as_mut().ok_or("没有可撤销的批量替换")?;
+        let (id, _) = state.undo.as_ref().ok_or("没有可撤销的批量替换")?;
         if id != &batch_id {
             return Err("仅能撤销最近一次批量替换".to_owned());
         }
-        let (undone_files, failures) = otterdive_core::fs::undo_directory_replace(batch);
+        let (id, mut batch) = state.undo.take().unwrap();
+        drop(state);
+        let (undone_files, failures) = otterdive_core::fs::undo_directory_replace(&mut batch);
         let dto = ReplaceApplyDto {
             batch_id,
             applied_files: 0,
@@ -1271,8 +1306,8 @@ async fn undo_workspace_replace(
             undone_files,
             failures: replace_failures(&failures),
         };
-        if batch.files.is_empty() {
-            state.undo = None;
+        if !batch.files.is_empty() {
+            service.lock().map_err(|_| "替换服务不可用")?.undo = Some((id, batch));
         }
         Ok(dto)
     })
@@ -1434,9 +1469,12 @@ fn collect_tree_items(root: &Path, depth: usize, out: &mut Vec<TreeItemDto>) {
             Some((entry, file_type, name, path))
         })
         .collect::<Vec<_>>();
-    entries.sort_by_key(|entry| {
-        let is_file = entry.1.is_file();
-        (is_file, entry.2.to_ascii_lowercase())
+    entries.sort_by(|a, b| {
+        a.1.is_file().cmp(&b.1.is_file()).then_with(|| {
+            a.2.bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(b.2.bytes().map(|b| b.to_ascii_lowercase()))
+        })
     });
 
     for (_entry, file_type, name, path) in entries {
@@ -1813,6 +1851,20 @@ fn should_skip_tree_entry(name: &str, is_dir: bool) -> bool {
             ))
 }
 
+// All recognized fixed names and extensions fit in this stack buffer.
+fn ascii_label<'a>(name: &'a str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    if !name.is_ascii() {
+        return None;
+    }
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(name);
+    }
+    let dst = buf.get_mut(..name.len())?;
+    dst.copy_from_slice(name.as_bytes());
+    dst.make_ascii_lowercase();
+    std::str::from_utf8(dst).ok()
+}
+
 fn is_text_like(path: &Path) -> bool {
     if language_from_file_name(path).is_some() {
         return true;
@@ -1820,7 +1872,11 @@ fn is_text_like(path: &Path) -> bool {
 
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| language_from_extension(&ext.to_ascii_lowercase()).is_some())
+        .map(|ext| {
+            ascii_label(ext, &mut [0; 32])
+                .and_then(language_from_extension)
+                .is_some()
+        })
         .unwrap_or(true)
 }
 
@@ -1842,8 +1898,7 @@ pub(crate) fn language_from_path(path: Option<&Path>) -> String {
 }
 
 fn language_from_file_name(path: &Path) -> Option<&'static str> {
-    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    match name.as_str() {
+    match ascii_label(path.file_name()?.to_str()?, &mut [0; 32])? {
         "dockerfile" | "containerfile" => Some("dockerfile"),
         "makefile" | "gnumakefile" => Some("shell"),
         ".babelrc" | ".bowerrc" | ".eslintrc" | ".jscsrc" | ".jshintrc" | ".prettierrc" => {
@@ -1951,13 +2006,39 @@ fn parse_line_ending(label: &str) -> LineEnding {
     }
 }
 
-fn normalize_line_endings(text: &str, line_ending: LineEnding) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    match line_ending {
-        LineEnding::Lf => normalized,
-        LineEnding::Crlf => normalized.replace('\n', "\r\n"),
-        LineEnding::Cr => normalized.replace('\n', "\r"),
+fn normalize_line_endings(text: &str, line_ending: LineEnding) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let first = memchr::memchr2_iter(b'\n', b'\r', bytes).find(|&i| match line_ending {
+        LineEnding::Lf => bytes[i] == b'\r',
+        LineEnding::Cr => bytes[i] == b'\n',
+        LineEnding::Crlf => {
+            if bytes[i] == b'\r' {
+                bytes.get(i + 1) != Some(&b'\n')
+            } else {
+                i == 0 || bytes[i - 1] != b'\r'
+            }
+        }
+    });
+    if first.is_none() {
+        return std::borrow::Cow::Borrowed(text);
     }
+    let eol = match line_ending {
+        LineEnding::Cr => "\r",
+        LineEnding::Lf => "\n",
+        LineEnding::Crlf => "\r\n",
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for i in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+        if i < last {
+            continue;
+        }
+        out.push_str(&text[last..i]);
+        out.push_str(eol);
+        last = i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
 }
 
 pub(crate) fn encoding_label(encoding: EncodingKind) -> &'static str {

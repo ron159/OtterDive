@@ -1306,33 +1306,41 @@ export class MarkdownEditorBridge {
     const markers = matches.map((match, index) => ({
       marker: `${markerPrefix}${index.toString(36).padStart(7, "0")}Qx`,
       match,
-      rawIndex: -1,
       cleanIndex: -1,
     }));
 
-    const descending = [...markers].sort((left, right) => {
-      const leftPath = left.match.block.path.join(".");
-      const rightPath = right.match.block.path.join(".");
-      return leftPath === rightPath ? right.match.start - left.match.start : leftPath.localeCompare(rightPath);
-    });
-    for (const item of descending) {
-      if (!injectSearchMarker(state, item.match.block.path, item.match.start, item.marker)) {
+    const blocks = new Map<string, typeof markers>();
+    for (const item of markers) {
+      const key = JSON.stringify(item.match.block.path);
+      const group = blocks.get(key);
+      if (group) group.push(item);
+      else blocks.set(key, [item]);
+    }
+    for (const group of blocks.values()) {
+      const ordered = group.map(item => ({ at: item.match.start, marker: item.marker }));
+      if (!injectSearchMarkers(state, group[0].match.block.path, ordered)) {
         throw new Error("无法映射 Markdown 搜索结果位置");
       }
     }
 
     const markedMarkdown = this.muya.editor.jsonState.getMarkdownFromState(state);
-    for (const item of markers) {
-      item.rawIndex = markedMarkdown.indexOf(item.marker);
-      if (item.rawIndex < 0) throw new Error("无法定位 Markdown 搜索结果标记");
+    const pieces: string[] = [];
+    let last = 0;
+    let removed = 0;
+    let count = 0;
+    for (let at = markedMarkdown.indexOf(markerPrefix); at >= 0; at = markedMarkdown.indexOf(markerPrefix, last)) {
+      const index = parseInt(markedMarkdown.slice(at + markerPrefix.length, at + markerPrefix.length + 7), 36);
+      const item = markers[index];
+      if (!item || item.cleanIndex >= 0 || !markedMarkdown.startsWith(item.marker, at)) throw new Error("无法定位 Markdown 搜索结果标记");
+      item.cleanIndex = at - removed;
+      pieces.push(markedMarkdown.slice(last, at));
+      last = at + item.marker.length;
+      removed += item.marker.length;
+      count++;
     }
-
-    let removedLength = 0;
-    for (const item of [...markers].sort((left, right) => left.rawIndex - right.rawIndex)) {
-      item.cleanIndex = item.rawIndex - removedLength;
-      removedLength += item.marker.length;
-    }
-    const source = markers.reduce((markdown, item) => markdown.replace(item.marker, ""), markedMarkdown);
+    if (count !== markers.length) throw new Error("无法定位 Markdown 搜索结果标记");
+    pieces.push(markedMarkdown.slice(last));
+    const source = pieces.join("");
     const sourceLines = source.split("\n");
     const lineStarts = markdownLineStarts(source);
 
@@ -1488,11 +1496,10 @@ function markdownAppearanceSignature(darkMode: boolean, fontSize: number, fontFa
   return JSON.stringify([darkMode, fontSize, fontFamily]);
 }
 
-function injectSearchMarker(
+function injectSearchMarkers(
   state: unknown,
   path: Array<string | number>,
-  offset: number,
-  marker: string,
+  markers: Array<{ at: number; marker: string }>,
 ) {
   if (path.length === 0) return false;
   let node = state;
@@ -1505,8 +1512,17 @@ function injectSearchMarker(
   const holder = node as Record<string | number, unknown>;
   const text = holder[key];
   if (typeof text !== "string") return false;
-  const at = Math.min(text.length, Math.max(0, offset));
-  holder[key] = `${text.slice(0, at)}${marker}${text.slice(at)}`;
+  const pieces: string[] = [];
+  let from = 0;
+  // Equal offsets were inserted in reverse order by the descending splice.
+  markers.reverse().sort((a, b) => a.at - b.at);
+  for (const { at, marker } of markers) {
+    const to = Math.min(text.length, Math.max(0, at));
+    pieces.push(text.slice(from, to), marker);
+    from = to;
+  }
+  pieces.push(text.slice(from));
+  holder[key] = pieces.join("");
   return true;
 }
 

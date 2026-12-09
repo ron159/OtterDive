@@ -1,4 +1,8 @@
 import { bindMarkdownSectionView } from "./markdownSectionView";
+import { createTextBuffer } from "monaco-editor/editor/common/model/textModel";
+import { SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch";
+import { mountVirtualRows } from "./virtualRows";
+import { utf8Size } from "./utf8Offsets";
 import { PagedDocumentController, pageLocalPosition, type PageTarget } from "./pagedDocument";
 import { regexReplacementAt } from "./searchReplacement";
 import { textSpacingEdits } from "./textSpacing";
@@ -1001,7 +1005,16 @@ const documentSizeTimers = new globalThis.Map<number, number>();
 let unsavedResolver: ((value: UnsavedChoice) => void) | null = null;
 let confirmResolver: ((value: boolean) => void) | null = null;
 let textInputResolver: ((value: string | null) => void) | null = null;
-let searchDecorations: monaco.editor.IEditorDecorationsCollection | null = null;
+let searchDecorations: {
+  doc: OpenDocument;
+  model: monaco.editor.ITextModel;
+  report: SearchReportDto;
+  total: number;
+  version: number;
+  activeIndex: number;
+  ids: globalThis.Map<number, string>;
+  clear: () => void;
+} | null = null;
 let activeSearchDecoration: monaco.editor.IEditorDecorationsCollection | null = null;
 let windowCloseConfirmed = false;
 let windowCloseInProgress = false;
@@ -1283,7 +1296,10 @@ const setButtonLabel = (id: string, value: string, accessible = value) => {
   button.setAttribute("aria-label", accessible);
 };
 
+const svgCache = new globalThis.Map<string, string>();
 function iconSvg(name: string) {
+  const cached = svgCache.get(name);
+  if (cached !== undefined) return cached;
   const iconNode = lucideIcons[name];
   if (!iconNode) return "";
   const svg = createLucideElement(iconNode, {
@@ -1294,7 +1310,9 @@ function iconSvg(name: string) {
     height: "18",
     "stroke-width": "1.9",
   });
-  return svg.outerHTML;
+  const markup = svg.outerHTML;
+  svgCache.set(name, markup);
+  return markup;
 }
 
 function treeFolder(accent: string, tone: string): TreeIconDescriptor {
@@ -1399,13 +1417,12 @@ syncDocumentThemeState();
 SYSTEM_THEME_QUERY.addEventListener("change", handleSystemThemeChange);
 let analysedRows: ResultRow[] | null = null;
 let analysisUndo: ResultRow[][] = [];
-let analysisWorker: Worker | null = null;
-let analysisGeneration = 0;
+let cancelActiveAnalysis: (() => void) | null = null;
+let idleAnalysisWorker: Worker | null = null;
 let analysisVisibleRows = 400;
 let workspaceSearchRunId: number | null = null;
 let workspaceSearchCancelRequested = false;
 
-bootstrap();
 
 let checkingExternalFiles = false;
 
@@ -1457,6 +1474,7 @@ function bootstrap() {
       ...(state.workspace?.items.filter((item) => !item.isDir).map((item) => item.path) ?? []),
     ]),
     getWorkspaceRoot: () => state.workspace?.root,
+    headingOptionsKey: () => JSON.stringify(markdownPreviewOptions().extensions),
     renderHtml: async (source) => (await loadMarkdownModule()).renderMarkdownPreviewHtml(source, markdownPreviewOptions()),
   });
   registerFormattingProviders();
@@ -1523,7 +1541,6 @@ function bootstrap() {
   });
 
   bindResultAnalysis();
-  searchDecorations = editor.createDecorationsCollection();
   activeSearchDecoration = editor.createDecorationsCollection();
   bookmarkDecorations = editor.createDecorationsCollection();
   analyseBookmarkDecorations = editor.createDecorationsCollection();
@@ -1625,12 +1642,12 @@ function bootstrap() {
     openLink: href => void openMarkdownLink(href),
     layout: requestEditorLayout,
   });
-  bindPagedDocumentControls();
+  updatePagedWheel = bindPagedDocumentControls();
   for (const event of ["pointerdown", "keydown", "wheel", "beforeinput"]) {
     $("editorArea").addEventListener(event, () => { pendingMarkdownLocation = null; }, { capture: true, passive: true });
   }
   editor.onDidScrollChange(() => {
-    if (!pendingMarkdownLocation && isMarkdownLikeDocument()) scheduleSessionSave();
+    if (!pendingMarkdownLocation && isMarkdownLikeDocument()) scheduleScrollSessionSave();
     scheduleOutlineActiveHeading();
     syncMarkdownPreviewScroll();
     const line = editor.getVisibleRanges()[0]?.startLineNumber;
@@ -1642,8 +1659,10 @@ function bootstrap() {
   pinnedResultsResizeObserver.observe($("findResultsBody"));
   pinnedResultsResizeObserver.observe($("analyseResultHost").querySelector(".analyse-result-editor")!);
   pinnedResultsResizeObserver.observe($("bottomResultsDock"));
-  const pinnedResultsMutationObserver = new MutationObserver(() => window.requestAnimationFrame(layoutPinnedSearchResult));
-  pinnedResultsMutationObserver.observe($("findResultsBody"), { childList: true, subtree: true });
+  let frame = 0;
+  pinnedObserver = new MutationObserver(() => {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; layoutPinnedSearchResult(); });
+  });
   registerAppCommands();
   bindKeybindings();
 
@@ -2298,7 +2317,7 @@ function bindActions() {
     render: async text => (await loadMarkdownModule()).renderMarkdownPopoverDocument(text, markdownPreviewOptions()),
   });
   $("markdownPreview").addEventListener("click", handleMarkdownPreviewClick);
-  $("tree").addEventListener("scroll", scheduleSessionSave, { passive: true });
+  $("tree").addEventListener("scroll", scheduleScrollSessionSave, { passive: true });
   $("tree").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".tree-item");
     if (!button) return;
@@ -2374,6 +2393,11 @@ function bindActions() {
   $("pinSelectedSearchResultsButton").addEventListener("mousedown", event => event.preventDefault());
   $("pinSelectedSearchResultsButton").addEventListener("click", pinSelectedSearchResults);
   document.addEventListener("selectionchange", () => {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !($("findResultsBody").contains(selection.anchorNode) || $("findResultsBody").contains(selection.focusNode))) {
+      $<HTMLButtonElement>("pinSelectedSearchResultsButton").disabled = true;
+      return;
+    }
     $<HTMLButtonElement>("pinSelectedSearchResultsButton").disabled = !selectedSearchResultRows().length;
   });
   $("findCurrentButton").addEventListener("click", () => findSelectedDocuments(true));
@@ -2696,6 +2720,8 @@ function bindActions() {
     if (handleContextMenuKeydown(event)) return;
     if (event.key === "F2" && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
       const focusedTreeItem = document.activeElement?.closest<HTMLButtonElement>(".tree-item");
+      const activeIndex = treeRowIndices.get(activeDocument()?.path ?? "");
+      if (!focusedTreeItem && state.mode === "workspace" && state.showDirectory && activeIndex !== undefined) treeWindow?.reveal(activeIndex);
       const activeTreeItem = $("tree").querySelector<HTMLButtonElement>(".tree-item.active");
       const target = focusedTreeItem ?? activeTreeItem;
       if (state.mode === "workspace" && state.showDirectory && target) {
@@ -2745,8 +2771,8 @@ function bindActions() {
   $("appUpdatePopoverInstallButton").addEventListener("click", () => void installAppUpdate());
 
   editor.onDidChangeCursorPosition(() => {
-    renderChrome();
-    if (!pendingMarkdownLocation && isMarkdownLikeDocument()) scheduleSessionSave();
+    scheduleCursorStatus();
+    if (!pendingMarkdownLocation && isMarkdownLikeDocument()) scheduleScrollSessionSave();
   });
 }
 
@@ -4284,8 +4310,10 @@ function pagedController(doc: OpenDocument) {
   return controller;
 }
 
+let updatePagedWheel: (() => void) | undefined;
 function renderPagedDocumentControls() {
   markdownSections?.sync();
+  updatePagedWheel?.();
   const doc = activeDocument(); const toolbar = $("pagedDocumentToolbar");
   toolbar.classList.toggle("hidden", !doc?.paged);
   $("editorWrap").classList.toggle("paged-document-open", Boolean(doc?.paged));
@@ -4341,13 +4369,23 @@ function bindPagedDocumentControls() {
       if (direction) continueScroll(direction);
     }
   });
-  $("editor").addEventListener("wheel", event => {
+  const onWheel = (event: WheelEvent) => {
     if (event.ctrlKey || event.metaKey) return;
     if (continueScroll(event.deltaY)) {
       const edge = event.deltaY>0 ? editor.getScrollTop()+editor.getLayoutInfo().height>=editor.getScrollHeight()-4 : editor.getScrollTop()<=0;
       if (edge) event.preventDefault();
     }
-  }, { passive: false });
+  };
+  let attached = false;
+  function syncWheel() {
+    const enabled = !!activeDocument()?.paged;
+    if (enabled === attached) return;
+    attached = enabled;
+    if (enabled) $("editor").addEventListener("wheel", onWheel, { passive: false });
+    else $("editor").removeEventListener("wheel", onWheel);
+  }
+  syncWheel();
+  return syncWheel;
 }
 
 async function searchPagedDocuments(scope: "current" | "open", showPanel: boolean, recordHistory: boolean, navigate: boolean) {
@@ -4362,6 +4400,7 @@ async function searchPagedDocuments(scope: "current" | "open", showPanel: boolea
   if (recordHistory) commitSearchHistory(); resetResultAnalysis();
   const requestId = beginWorkspaceSearch("search", "searching"); workspaceSearchCancelRequested = false;
   const hits = documents.filter(doc => !doc.paged).map(doc => ({ path: doc.path || doc.title, fileName: doc.title, encoding: doc.encoding, matches: modelMatches(doc, false) })).filter(hit => hit.matches.length);
+  const hitsByPath = new globalThis.Map<string, FileHitDto>(hits.map(hit => [hit.path, hit]));
   const report: SearchReportDto = { hits, skipped: [], total: hits.reduce((n,hit) => n+hit.matches.length,0) };
   state.results = report; state.searchScope = scope; state.searchQuery = query; state.searchSignature = currentSearchSignature(scope); state.activeResultIndex = -1; state.panel = "results";
   if (showPanel) openBottomResults("search");
@@ -4370,8 +4409,9 @@ async function searchPagedDocuments(scope: "current" | "open", showPanel: boolea
   channel.onmessage = event => {
     if (requestId !== state.workspaceSearchRequestId || done) return;
     for (const hit of event.report.hits) {
-      const previous = report.hits.find(item => item.path === hit.path);
-      if (previous) previous.matches.push(...hit.matches); else report.hits.push(hit);
+      const previous = hitsByPath.get(hit.path);
+      if (previous) { for (const match of hit.matches) previous.matches.push(match); }
+      else { hitsByPath.set(hit.path, hit); report.hits.push(hit); }
     }
     report.total += event.report.total;
     if (event.done) {
@@ -4450,7 +4490,7 @@ function ensureDocumentModel(doc: OpenDocument) {
     if (doc.id === state.activeId) {
       if (wasDirty !== doc.dirty) renderChrome();
       else renderDocumentStatus();
-      if (isOutlineVisible()) renderMarkdownOutline();
+      if (isOutlineVisible()) scheduleMarkdownOutline();
       scheduleMarkdownPreviewRender();
       scheduleMarkdownEditorSync(doc);
     } else if (doc.id === sideDocumentId) {
@@ -4489,7 +4529,7 @@ function scheduleDocumentSizeUpdate(doc: OpenDocument) {
   if (previous !== undefined) window.clearTimeout(previous);
   const timer = window.setTimeout(() => {
     documentSizeTimers.delete(doc.id);
-    doc.fileSize = new Blob([documentText(doc)]).size;
+    doc.fileSize = utf8Size(documentText(doc));
     if (doc.id === commandDocument().id) renderDocumentStatus(doc);
   }, 400);
   documentSizeTimers.set(doc.id, timer);
@@ -5254,7 +5294,9 @@ function focusExplorer() {
   state.showDirectory = true;
   renderWorkspace();
   renderChrome();
-  const target = $("tree").querySelector<HTMLButtonElement>(".tree-item.active, .tree-item");
+  const index = treeRowIndices.get(activeDocument()?.path ?? "");
+  if (index !== undefined) treeWindow?.reveal(index);
+  const target = $("tree").querySelector<HTMLButtonElement>(".tree-item.active") ?? $("tree").querySelector<HTMLButtonElement>(".tree-item");
   (target ?? $<HTMLButtonElement>("directoryToggle")).focus();
   scheduleSessionSave();
 }
@@ -5902,9 +5944,9 @@ async function renameTreeEntry() {
 }
 
 function beginInlineTreeRename(target: TreeContextTarget) {
-  const row = Array.from($("tree").querySelectorAll<HTMLButtonElement>(".tree-item")).find(
-    (item) => item.dataset.path === target.path,
-  );
+  const index = treeRowIndices.get(target.path);
+  if (index !== undefined) treeWindow?.reveal(index);
+  const row = $("tree").querySelector<HTMLButtonElement>(`.tree-item[data-path="${CSS.escape(target.path)}"]`);
   if (!row) return;
 
   const renameRow = document.createElement("div");
@@ -5922,11 +5964,13 @@ function beginInlineTreeRename(target: TreeContextTarget) {
   input.spellcheck = false;
   name?.replaceWith(input);
   row.replaceWith(renameRow);
+  if (index !== undefined) treeWindow?.replace(index, renameRow);
 
   let settled = false;
   const finish = (commit: boolean) => {
     if (settled) return;
     settled = true;
+    renderedWorkspace = null;
     if (!commit) {
       renderWorkspace();
       return;
@@ -6424,13 +6468,17 @@ function flattenSearchResults() {
   return state.results ? flattenSearchReport(state.results) : [];
 }
 
+const flattenedReports = new WeakMap<SearchReportDto, { total: number; items: Array<{ path: string; fileName: string; match: TextMatchDto }> }>();
 function flattenSearchReport(report: SearchReportDto) {
+  const cached = flattenedReports.get(report);
+  if (cached?.total === report.total) return cached.items;
   const items: Array<{ path: string; fileName: string; match: TextMatchDto }> = [];
   for (const hit of report.hits) {
     for (const match of hit.matches) {
       items.push({ path: hit.path, fileName: hit.fileName, match });
     }
   }
+  flattenedReports.set(report, { total: report.total, items });
   return items;
 }
 
@@ -6572,6 +6620,7 @@ function handleSearchResultWheel(event: WheelEvent) {
 function setSearchResultFontSize(value: number) {
   searchResultFontSize = Math.min(24, Math.max(10, value));
   $("findResultsBody").style.setProperty("--search-result-font-size", `${searchResultFontSize}px`);
+  for (const mounted of virtualSearchLists.values()) mounted.measureRows();
   layoutPinnedSearchResult();
 }
 
@@ -6660,7 +6709,10 @@ function setPinnedResultsOpen(open: boolean) {
   if (!open) $("togglePinnedResultsButton").focus();
 }
 
+let pinnedObserver: MutationObserver | undefined;
 function layoutPinnedSearchResult() {
+  if (state.pinnedResults.length) pinnedObserver?.observe($("findResultsBody"), { childList: true, subtree: true });
+  else pinnedObserver?.disconnect();
   const body = $("findResultsBody");
   if (!state.pinnedResults.length) {
     body.style.removeProperty("--pinned-search-width");
@@ -6852,6 +6904,9 @@ function searchDirection() {
 }
 
 function scrollActiveResultIntoView() {
+  for (const mounted of virtualSearchLists.values()) {
+    if (mounted.report === state.results) mounted.reveal(state.activeResultIndex);
+  }
   $("findResultsBody")
     .querySelector<HTMLElement>(`[data-current-search-results="true"] [data-result-index="${state.activeResultIndex}"]`)
     ?.scrollIntoView({ block: "nearest" });
@@ -6876,6 +6931,7 @@ function resetSearchResults(preserveMarkdownSelection = false) {
   state.searchSignature = "";
   state.activeResultIndex = -1;
   searchDecorations?.clear();
+  searchDecorations = null;
   activeSearchDecoration?.clear();
   markdownEditor?.clearSearch(preserveMarkdownSelection);
   setCurrentFindError("");
@@ -7090,9 +7146,7 @@ function replaceOpenDocuments() {
 
 
 function resetResultAnalysis() {
-  analysisGeneration += 1;
-  analysisWorker?.terminate();
-  analysisWorker = null;
+  cancelActiveAnalysis?.();
   analysedRows = null;
   analysisUndo = [];
   $("resultAnalysisStatus").textContent = "";
@@ -7107,19 +7161,29 @@ function resultAnalysisRows() {
 }
 
 async function runResultAnalysis(action: AnalysisStep["action"]) {
-  if (analysisWorker || workspaceSearchIsBusy()) return;
+  if (cancelActiveAnalysis || workspaceSearchIsBusy()) return;
   const rows = resultAnalysisRows();
   if (!rows.length) { $("resultAnalysisStatus").textContent = "没有可分析的结果"; return; }
-  const generation = ++analysisGeneration;
-  const worker = new Worker(new URL("./resultAnalysisWorker.ts", import.meta.url), { type: "module" });
-  analysisWorker = worker;
+  const worker = idleAnalysisWorker ?? new Worker(new URL("./resultAnalysisWorker.ts", import.meta.url), { type: "module" });
+  idleAnalysisWorker = null;
   $("resultAnalysisStatus").textContent = "正在分析…";
+  let settled = false;
   const timer = window.setTimeout(() => finish("分析超时，请简化正则表达式"), 3000);
-  const finish = (error?: string, next?: ResultRow[]) => {
+  const detach = () => {
+    settled = true;
+    worker.onmessage = null;
+    worker.onerror = null;
     window.clearTimeout(timer);
+    cancelActiveAnalysis = null;
+  };
+  cancelActiveAnalysis = () => {
+    detach();
     worker.terminate();
-    if (generation !== analysisGeneration) return;
-    analysisWorker = null;
+  };
+  const finish = (error?: string, next?: ResultRow[]) => {
+    if (settled) return;
+    detach();
+    if (next) idleAnalysisWorker = worker; else worker.terminate();
     if (next) {
       analysisUndo = [...analysisUndo.slice(-4), rows];
       analysedRows = next;
@@ -7150,7 +7214,7 @@ function bindResultAnalysis() {
   $("resultAnalysisSource").addEventListener("change", resetResultAnalysis);
   $("resultAnalysisReset").addEventListener("click", resetResultAnalysis);
   $("resultAnalysisUndo").addEventListener("click", () => {
-    if (analysisWorker) return;
+    if (cancelActiveAnalysis) return;
     const previous = analysisUndo.pop();
     if (previous) { analysedRows = previous; $("resultAnalysisStatus").textContent = `已撤销，恢复 ${previous.length} 条`; renderSearchSidebarResults(); }
   });
@@ -7162,13 +7226,28 @@ function bindResultAnalysis() {
 function renderResultAnalysis(body: HTMLElement, summary: HTMLElement) {
   const rows = analysedRows!;
   summary.textContent = `二次分析 · ${rows.length} 条 · 保留原始文件位置`;
-  body.innerHTML = `<div class="find-result-list">${rows.slice(0, analysisVisibleRows).map((row, index) => `<div class="find-result-item">${searchResultPinButton(index, row.line, undefined, true)}<div class="find-result-row" role="button" tabindex="0" data-analysis-row="${index}"><span class="find-result-line">${row.line}:${row.column}</span><span class="find-result-preview">${escapeHtml(row.text)}</span><small>${escapeHtml(row.path)}</small></div></div>`).join("")}</div>${rows.length > analysisVisibleRows ? '<button class="tool-button" id="moreAnalysisRows">继续显示</button>' : ""}`;
-  body.querySelectorAll<HTMLElement>("[data-analysis-row]").forEach(button => button.addEventListener("click", (event) => {
-    if (mouseClickHasTextSelection(event, button)) return;
+  const list = document.createElement("div"); list.className = "find-result-list";
+  const more = document.createElement("button"); more.className = "tool-button"; more.textContent = "继续显示";
+  body.replaceChildren(list, more);
+  let rendered = 0;
+  const append = () => {
+    const limit = Math.min(analysisVisibleRows, rows.length);
+    const parts = [];
+    for (; rendered < limit; rendered++) {
+      const row = rows[rendered];
+      parts.push(`<div class="find-result-item">${searchResultPinButton(rendered, row.line, undefined, true)}<div class="find-result-row" role="button" tabindex="0" data-analysis-row="${rendered}"><span class="find-result-line">${row.line}:${row.column}</span><span class="find-result-preview">${escapeHtml(row.text)}</span><small>${escapeHtml(row.path)}</small></div></div>`);
+    }
+    list.insertAdjacentHTML("beforeend", parts.join(""));
+    more.classList.toggle("hidden", rendered >= rows.length);
+  };
+  list.addEventListener("click", event => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-analysis-row]");
+    if (!button || mouseClickHasTextSelection(event, button)) return;
     const row = rows[Number(button.dataset.analysisRow)];
     void openResult(row.path, row.line, row.column);
-  }));
-  $("moreAnalysisRows")?.addEventListener("click", () => { analysisVisibleRows += 400; renderSearchSidebarResults(); });
+  });
+  more.onclick = () => { analysisVisibleRows += 400; append(); };
+  append();
 }
 
 
@@ -7204,11 +7283,11 @@ async function searchWorkspace() {
     if (requestId !== state.workspaceSearchRequestId || done) return;
     for (const hit of event.report.hits) {
       const existing = hitsByPath.get(hit.path);
-      if (existing) existing.matches.push(...hit.matches);
+      if (existing) { for (const match of hit.matches) existing.matches.push(match); }
       else { hitsByPath.set(hit.path, hit); report.hits.push(hit); }
     }
     report.total += event.report.total;
-    report.skipped.push(...event.report.skipped);
+    for (const skipped of event.report.skipped) report.skipped.push(skipped);
     report.filesScanned = Math.max(report.filesScanned ?? 0, event.report.filesScanned ?? 0);
     report.elapsedMs = event.report.elapsedMs;
     if (event.done) {
@@ -7438,6 +7517,28 @@ function searchReplaceRequest(root: string, query: string, replacement: string) 
 function modelMatches(doc: OpenDocument, allowSelection = true): TextMatchDto[] {
   const query = ($("findInput") as HTMLInputElement).value;
   const mode = getSearchMode();
+  if (!doc.model && !allowSelection) {
+    const { textBuffer, disposable } = createTextBuffer(doc.text, 1);
+    try {
+      const buffer = {
+        getLineContent: (line: number) => textBuffer.getLineContent(line),
+        getPositionAt: (offset: number) => textBuffer.getPositionAt(offset),
+        getOffsetAt: (p: monaco.IPosition) => textBuffer.getOffsetAt(p.lineNumber, p.column),
+        getEOL: () => textBuffer.getEOL(),
+        getValueInRange: (range: monaco.IRange, eol?: number) => textBuffer.getValueInRange(range, eol),
+      };
+      const last = textBuffer.getLineCount();
+      const range = new monaco.Range(1, 1, last, textBuffer.getLineLength(last) + 1);
+      const params = new SearchParams(editorSearchQuery(query), mode === "regex", $<HTMLInputElement>("matchCaseInput").checked, null);
+      return TextModelSearch.findMatches(buffer, params, range, true, Number.MAX_SAFE_INTEGER)
+        .filter(m => !$<HTMLInputElement>("wholeWordInput").checked || wholeWordMatch(buffer, m.range))
+        .map(({ range }) => ({
+          start: buffer.getOffsetAt(range.getStartPosition()), end: buffer.getOffsetAt(range.getEndPosition()),
+          line: range.startLineNumber, column: range.startColumn,
+          lineText: buffer.getLineContent(range.startLineNumber), matchedText: buffer.getValueInRange(range),
+        }));
+    } finally { disposable.dispose(); }
+  }
   const model = ensureDocumentModel(doc);
   const matches = model.findMatches(
     editorSearchQuery(query),
@@ -7467,12 +7568,15 @@ function matchAllowed(doc: OpenDocument, match: monaco.editor.FindMatch, allowSe
     if (!selectedRange || !rangeContainsRange(selectedRange, match.range)) return false;
   }
   if (!($("wholeWordInput") as HTMLInputElement).checked) return true;
-  const model = ensureDocumentModel(doc);
-  const line = model.getLineContent(match.range.startLineNumber);
-  const start = match.range.startColumn - 1;
-  const end = match.range.endColumn - 1;
+  return wholeWordMatch(ensureDocumentModel(doc), match.range);
+}
+
+function wholeWordMatch(model: { getLineContent(line: number): string }, range: monaco.IRange) {
+  const line = model.getLineContent(range.startLineNumber);
+  const start = range.startColumn - 1;
+  const end = range.endColumn - 1;
   const before = Array.from(line.slice(Math.max(0, start - 2), start)).at(-1) ?? "";
-  const endLine = model.getLineContent(match.range.endLineNumber);
+  const endLine = model.getLineContent(range.endLineNumber);
   const after = Array.from(endLine.slice(end, end + 2))[0] ?? "";
   return !isWordChar(before) && !isWordChar(after);
 }
@@ -8134,17 +8238,34 @@ function renderDocumentStatus(doc = commandDocument()) {
   $("statusDocumentState").textContent = [doc.readOnly ? "只读" : doc.saving ? "正在保存" : doc.dirty ? "未保存" : "", doc.encodingStatus]
     .filter(Boolean)
     .join(" · ");
-  const position = commandEditor().getPosition() ?? { lineNumber: 1, column: 1 };
-  const page = doc.paged ? pagedDocuments.get(doc.id)?.page : undefined;
-  const sourceLine = position.lineNumber+(page?.startLine ?? 1)-1;
-  const sourceColumn = position.column+(position.lineNumber===1 ? (page?.startColumn ?? 1)-1 : 0);
   $("statusRight").innerHTML = [
-    `第 ${sourceLine} 行，第 ${sourceColumn} 列`,
+    cursorLabel(doc),
     `${documentLineCount(doc)} 行${doc.paged ? "（当前窗口）" : ""}`,
     `${documentValueLength(doc)} 字符${doc.paged ? "（当前窗口）" : ""}`,
     `${formatBytes(doc.fileSize)}`,
     writingStatisticsLabel(doc),
   ].filter(Boolean).map((item) => `<span>${item}</span>`).join(`<span class="dot"></span>`);
+}
+
+function cursorLabel(doc: OpenDocument) {
+  const position = commandEditor().getPosition() ?? { lineNumber: 1, column: 1 };
+  const page = doc.paged ? pagedDocuments.get(doc.id)?.page : undefined;
+  const sourceLine = position.lineNumber + (page?.startLine ?? 1) - 1;
+  const sourceColumn = position.column + (position.lineNumber === 1 ? (page?.startColumn ?? 1) - 1 : 0);
+  return `第 ${sourceLine} 行，第 ${sourceColumn} 列`;
+}
+
+let cursorFrame = 0;
+let selectionStatusTimer = 0;
+function scheduleCursorStatus() {
+  if (!cursorFrame) cursorFrame = requestAnimationFrame(() => { cursorFrame = 0; renderCursorPosition(); });
+  window.clearTimeout(selectionStatusTimer);
+  selectionStatusTimer = window.setTimeout(() => renderDocumentStatus(), 120);
+}
+
+function renderCursorPosition() {
+  const label = $("statusRight").firstElementChild;
+  if (label) label.textContent = cursorLabel(commandDocument());
 }
 
 function commandElementIds(): Record<string, string> {
@@ -8256,6 +8377,8 @@ function renderWorkspace() {
   workspace.classList.toggle("panel-collapsed", inWorkspaceMode && !state.showDirectory);
   $("directoryToggle").classList.toggle("active", inWorkspaceMode && state.showDirectory);
   if (!state.workspace) {
+    treeWindow?.dispose(); treeWindow = undefined;
+    treeRowIndices.clear();
     renderedWorkspace = null;
     renderedCollapsedDirsSignature = "";
     $("tree").innerHTML = `<div class="empty">还没有打开目录，带水獭去看看吧</div>`;
@@ -8265,52 +8388,47 @@ function renderWorkspace() {
   renderWorkspaceTree();
 }
 
+let treeWindow: ReturnType<typeof mountVirtualRows> | undefined;
+let treeActive: HTMLElement | null = null;
+const treeRowIndices = new globalThis.Map<string, number>();
 function renderWorkspaceTree() {
-  if (!state.workspace) {
-    renderedWorkspace = null;
-    renderedCollapsedDirsSignature = "";
-    $("tree").innerHTML = `<div class="empty">还没有打开目录，带水獭去看看吧</div>`;
-    return;
-  }
+  if (!state.workspace) return;
   const tree = $("tree");
-  const collapsedSignature = [...state.collapsedDirs].sort().join("\u0000");
-  if (renderedWorkspace !== state.workspace || renderedCollapsedDirsSignature !== collapsedSignature) {
-    tree.innerHTML = renderTreeRows(visibleTreeItems(state.workspace.items), null);
+  const signature = [...state.collapsedDirs].join("\u0000");
+  if (renderedWorkspace !== state.workspace || renderedCollapsedDirsSignature !== signature) {
+    treeWindow?.dispose();
+    treeWindow = undefined;
     renderedWorkspace = state.workspace;
-    renderedCollapsedDirsSignature = collapsedSignature;
+    renderedCollapsedDirsSignature = signature;
+    const visible = visibleTreeItems(state.workspace.items);
+    const rows: Array<{ item: TreeItemDto; empty: boolean }> = [];
+    treeRowIndices.clear();
+    visible.forEach((item, i) => {
+      treeRowIndices.set(item.path, rows.length);
+      rows.push({ item, empty: false });
+      if (item.isDir && !state.collapsedDirs.has(item.path) && (!visible[i + 1] || visible[i + 1].depth <= item.depth)) rows.push({ item, empty: true });
+    });
+    if (rows.length === 0) tree.innerHTML = '<div class="empty compact">这个文件夹空空的</div>';
+    else treeWindow = mountVirtualRows(tree, tree, () => rows.length, i => 27 * i, i => {
+      const { item, empty } = rows[i];
+      const node = document.createElement(empty ? "div" : "button");
+      node.style.setProperty("--tree-depth", String(item.depth + Number(empty)));
+      if (empty) { node.className = "tree-empty-row"; node.textContent = "这个文件夹空空的"; return node; }
+      const expanded = item.isDir && !state.collapsedDirs.has(item.path);
+      node.className = "tree-item " + (item.isDir ? "dir" : "file");
+      node.dataset.path = item.path;
+      node.innerHTML = (item.isDir ? treeChevron(expanded) : '<span class="tree-chevron spacer" aria-hidden="true"></span>')
+        + treeEntryIcon(item, expanded) + `<span class="tree-name">${escapeHtml(item.name)}</span>`;
+      if (!item.isDir && item.path === activeDocument()?.path) { node.classList.add("active"); treeActive = node; }
+      return node;
+    });
   }
-  const activePath = activeDocument().path;
-  tree.querySelectorAll<HTMLElement>(".tree-item.active").forEach((item) => item.classList.remove("active"));
-  if (activePath) {
-    const activeRow = Array.from(tree.querySelectorAll<HTMLElement>(".tree-item.file"))
-      .find((item) => item.dataset.path === activePath);
-    activeRow?.classList.add("active");
+  const path = activeDocument()?.path;
+  if (!treeActive?.isConnected || treeActive.dataset.path !== path) {
+    treeActive?.classList.remove("active");
+    treeActive = path ? tree.querySelector<HTMLElement>(`.file[data-path="${CSS.escape(path)}"]`) : null;
+    treeActive?.classList.add("active");
   }
-}
-
-function renderTreeRows(items: TreeItemDto[], activePath: string | null | undefined) {
-  if (items.length === 0) return `<div class="empty compact">这个文件夹空空的</div>`;
-  const rows: string[] = [];
-  items.forEach((item, index) => {
-    const kind = item.isDir ? "dir" : "file";
-    const collapsed = item.isDir && state.collapsedDirs.has(item.path);
-    const expanded = item.isDir && !collapsed;
-    const active = !item.isDir && item.path === activePath ? " active" : "";
-    rows.push(
-      `<button class="tree-item ${kind}${active}" data-path="${escapeAttr(item.path)}" style="--tree-depth:${item.depth}">
-        ${item.isDir ? treeChevron(expanded) : `<span class="tree-chevron spacer" aria-hidden="true"></span>`}
-        ${treeEntryIcon(item, expanded)}
-        <span class="tree-name">${escapeHtml(item.name)}</span>
-      </button>`,
-    );
-    const next = items[index + 1];
-    if (expanded && (!next || next.depth <= item.depth)) {
-      rows.push(
-        `<div class="tree-empty-row" style="--tree-depth:${item.depth + 1}">这个文件夹空空的</div>`,
-      );
-    }
-  });
-  return rows.join("");
 }
 
 function visibleTreeItems(items: TreeItemDto[]) {
@@ -8328,11 +8446,11 @@ function visibleTreeItems(items: TreeItemDto[]) {
 function toggleDirectoryCollapse(path: string) {
   if (!path) return;
   if (state.collapsedDirs.has(path)) {
-    state.workspace?.items.forEach((item) => {
-      if (item.isDir && item.path !== path && pathMatchesTarget(item.path, path, true)) {
-        state.collapsedDirs.add(item.path);
-      }
-    });
+    const items = state.workspace?.items ?? [];
+    const index = items.findIndex(item => item.path === path);
+    if (index >= 0) for (let i = index + 1; i < items.length && items[i].depth > items[index].depth; i++) {
+      if (items[i].isDir) state.collapsedDirs.add(items[i].path);
+    }
     state.collapsedDirs.delete(path);
   } else {
     state.collapsedDirs.add(path);
@@ -8986,6 +9104,13 @@ function renderSearchSidebarResults() {
   const body = $("findResultsBody");
   const title = $("findResultsTitle");
   const summary = $("findResultsSummary");
+  const stream = document.getElementById("streamSearchResults");
+  const live = stream && virtualSearchLists.get(stream);
+  const keepStream = state.workspaceSearchStatus === "searching" && live && live.report === state.results;
+  if (!keepStream) {
+    for (const mounted of virtualSearchLists.values()) mounted.dispose();
+    virtualSearchLists.clear();
+  }
   const renderVersion = ++searchResultRenderVersion;
   renderWorkspaceSearchControls();
   syncBottomResults();
@@ -9000,6 +9125,7 @@ function renderSearchSidebarResults() {
   if (state.workspaceSearchStatus === "searching") {
     title.textContent = "搜索结果";
     summary.textContent = state.results ? searchReportSummary(state.results) : "准备搜索";
+    if (keepStream) { live.refresh(); return; }
     body.innerHTML = `<div class="find-result-actions" role="status"><span>正在扫描文件…</span><button class="tool-button" id="cancelWorkspaceSearchButton">取消搜索</button></div><div class="find-result-list" id="streamSearchResults"></div>`;
     $("cancelWorkspaceSearchButton").addEventListener("click", () => void cancelWorkspaceSearch());
     const list = $("streamSearchResults");
@@ -9196,6 +9322,78 @@ function formatSearchDuration(milliseconds: number) {
   return milliseconds < 1000 ? `${milliseconds} ms` : `${(milliseconds / 1000).toFixed(1)} s`;
 }
 
+type SearchGroup = { file: FileHitDto; firstRow: number; firstMatch: number; count: number };
+type SearchList = { measureRows: () => void; report: SearchReportDto; refresh: () => void; reveal: (index: number) => void; dispose: () => void };
+const virtualSearchLists = new globalThis.Map<HTMLElement, SearchList>();
+function mountSearchList(list: HTMLElement, report: SearchReportDto, batchId?: number) {
+  const groups: SearchGroup[] = [];
+  let rows = 0, matches = 0, processed = 0;
+  function appendGroups() {
+    const previous = groups.at(-1);
+    let dirty = -1;
+    if (previous && previous.file.matches.length !== previous.count) {
+      dirty = previous.firstRow;
+      rows += previous.file.matches.length - previous.count;
+      matches += previous.file.matches.length - previous.count;
+      previous.count = previous.file.matches.length;
+    }
+    while (processed < report.hits.length) {
+      const file = report.hits[processed++];
+      if (!file.matches.length) continue;
+      groups.push({ file, firstRow: rows, firstMatch: matches, count: file.matches.length });
+      rows += 1 + file.matches.length;
+      matches += file.matches.length;
+    }
+    return dirty;
+  }
+  function groupFor(index: number, key: "firstRow" | "firstMatch") {
+    let lo = 0, hi = groups.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (groups[mid][key] <= index) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+  appendGroups();
+  let rowHeight = 30, headerHeight = 32;
+  const height = (i: number) => rowHeight * i + (headerHeight - rowHeight) * (groupFor(i - 1, "firstRow") + 1);
+  const viewport = list.closest<HTMLElement>(".find-result-history-list") ?? list;
+  const windowed = mountVirtualRows(list, viewport, () => rows, height, i => {
+    const group = groups[groupFor(i, "firstRow")];
+    const node = document.createElement("div");
+    if (i === group.firstRow) {
+      node.className = "find-result-group";
+      node.style.borderBottom = "0";
+      node.innerHTML = `<header>${iconSvg("FileText")}<strong title="${escapeAttr(group.file.path)}">${escapeHtml(group.file.fileName)}</strong><span>${group.count} 处</span></header>`;
+    } else {
+      const within = i - group.firstRow - 1, index = group.firstMatch + within;
+      const hit = group.file.matches[within];
+      node.className = "find-result-item";
+      node.innerHTML = searchResultPinButton(index, hit.line, batchId) + `<div class="find-result-row ${report === state.results && index === state.activeResultIndex ? "result-active" : ""}" role="button" tabindex="0" data-result-index="${index}" ${batchId === undefined ? "" : `data-search-batch-id="${batchId}"`}><span class="find-result-line">${hit.line}:${hit.column}</span><span class="find-result-preview">${highlightMatchLine(hit)}</span></div>`;
+    }
+    return node;
+  });
+  function measureRows() {
+    rowHeight = list.querySelector<HTMLElement>(".find-result-item")?.getBoundingClientRect().height || rowHeight;
+    headerHeight = list.querySelector<HTMLElement>(".find-result-group")?.getBoundingClientRect().height || headerHeight;
+    windowed.update();
+  }
+  if (rows > 0) measureRows();
+  virtualSearchLists.set(list, {
+    report, measureRows, dispose: windowed.dispose,
+    refresh() {
+      const wasEmpty = rows === 0;
+      const dirty = appendGroups();
+      windowed.update(dirty);
+      if (wasEmpty && rows > 0) measureRows();
+    }, reveal(index) {
+      const group = groups[groupFor(index, "firstMatch")];
+      if (group) windowed.reveal(group.firstRow + 1 + index - group.firstMatch);
+    },
+  });
+}
+
 function renderProgressiveSearchResults(
   report: SearchReportDto,
   list: HTMLElement,
@@ -9207,6 +9405,10 @@ function renderProgressiveSearchResults(
   let resultIndex = 0;
   let rows: HTMLElement | null = null;
   list.dataset.currentSearchResults = String(report === state.results);
+  if (list.clientHeight || report.total > 1024 || list.id === "streamSearchResults") {
+    mountSearchList(list, report, batchId);
+    return;
+  }
 
   const appendBatch = () => {
     if (renderVersion !== searchResultRenderVersion || !list.isConnected) return;
@@ -9266,7 +9468,24 @@ function renderProgressiveReplaceResults(
   let matchIndex = 0;
   let rendered = 0;
   let rows: HTMLElement | null = null;
-  const limit = Math.min(report.total, state.workspaceReplaceVisibleResults);
+  let limit = Math.min(report.total, state.workspaceReplaceVisibleResults);
+  list.addEventListener("change", event => {
+    const check = event.target as HTMLInputElement;
+    const file = report.items[Number(check.dataset.fileIndex)];
+    if (!file || check.type !== "checkbox") return;
+    const ids = replaceSelections.get(file.fileId) ?? new Set<number>();
+    if (check.dataset.matchId === undefined) {
+      ids.clear();
+      if (check.checked) for (const match of file.matches) ids.add(match.matchId);
+      list.querySelectorAll<HTMLInputElement>(`input[data-file-index="${check.dataset.fileIndex}"][data-match-id]`).forEach(row => { row.checked = check.checked; });
+    } else {
+      const id = Number(check.dataset.matchId);
+      if (check.checked) ids.add(id); else ids.delete(id);
+      const header = list.querySelector<HTMLInputElement>(`input[data-file-index="${check.dataset.fileIndex}"]:not([data-match-id])`);
+      if (header) { header.checked = ids.size === file.matches.length; header.indeterminate = ids.size > 0 && !header.checked; }
+    }
+    replaceSelections.set(file.fileId, ids);
+  });
   const appendBatch = () => {
     if (renderVersion !== searchResultRenderVersion || !list.isConnected) return;
     const started = performance.now();
@@ -9280,7 +9499,7 @@ function renderProgressiveReplaceResults(
         const check = document.createElement("input"); check.type = "checkbox"; check.setAttribute("aria-label", `选择 ${item.fileName} 的全部替换`);
         const selected = replaceSelections.get(item.fileId) ?? new Set<number>();
         check.checked = selected.size === item.matches.length; check.indeterminate = selected.size > 0 && !check.checked; check.disabled = state.replacePreviewApplied;
-        check.addEventListener("change", () => { replaceSelections.set(item.fileId, new Set(check.checked ? item.matches.map((match) => match.matchId) : [])); renderSearchSidebarResults(); });
+        check.dataset.fileIndex = String(itemIndex);
         group.querySelector("header")?.prepend(check);
         list.appendChild(group);
         rows = group.lastElementChild as HTMLElement;
@@ -9295,7 +9514,7 @@ function renderProgressiveReplaceResults(
       const choice = document.createElement("div"); choice.className = "workbench-replace-choice";
       const check = document.createElement("input"); check.type = "checkbox"; check.checked = replaceSelections.get(item.fileId)?.has(match.matchId) ?? false;
       check.disabled = state.replacePreviewApplied; check.setAttribute("aria-label", `选择 ${item.fileName} 第 ${match.line} 行的替换`);
-      check.addEventListener("change", () => { const ids = replaceSelections.get(item.fileId)!; if (check.checked) ids.add(match.matchId); else ids.delete(match.matchId); });
+      check.dataset.fileIndex = String(itemIndex); check.dataset.matchId = String(match.matchId);
       choice.append(check, row); rows?.append(choice);
       matchIndex += 1;
       rendered += 1;
@@ -9310,18 +9529,22 @@ function renderProgressiveReplaceResults(
       window.requestAnimationFrame(appendBatch);
       return;
     }
-    if (limit < report.total) appendMoreResultsButton(list, report.total - limit);
+    if (limit < report.total) appendMoreResultsButton(list, report.total - limit, () => {
+      state.workspaceReplaceVisibleResults += 600;
+      limit = Math.min(report.total, state.workspaceReplaceVisibleResults);
+      appendBatch();
+    });
   };
   appendBatch();
 }
 
-function appendMoreResultsButton(list: HTMLElement, remaining: number) {
+function appendMoreResultsButton(list: HTMLElement, remaining: number, append: () => void) {
   const footer = document.createElement("div");
   footer.className = "find-results-more";
   footer.innerHTML = `<span>还有 ${remaining} 处结果</span><button class="tool-button">${iconSvg("ListPlus")}<span>继续显示</span></button>`;
   footer.querySelector("button")?.addEventListener("click", () => {
-    state.workspaceReplaceVisibleResults += 600;
-    renderSearchSidebarResults();
+    footer.remove();
+    append();
   });
   list.appendChild(footer);
 }
@@ -9336,10 +9559,10 @@ function currentOutlineHeadings(): { level: number; text: string; line?: number 
   }
   if (activeDocument().markdownEditMode === "wysiwyg") {
     if (!isMarkdownWysiwygActive() || !markdownEditor) return [];
-    const locations = markdownHeadingLocations(documentText(activeDocument()));
+    const locations = documentHeadings(activeDocument());
     return markdownEditor.getOutline().map((heading, index) => ({ ...heading, line: locations[index]?.line ?? 1 }));
   }
-  return markdownHeadingLocations(documentText(activeDocument()));
+  return documentHeadings(activeDocument());
 }
 
 function applyOutlineFilter() {
@@ -9348,6 +9571,11 @@ function applyOutlineFilter() {
   $("outlineEmpty").textContent = matches ? "" : rows.length ? "没有匹配的标题" : "添加标题后在这里导航";
 }
 
+let outlineTimer = 0;
+function scheduleMarkdownOutline() {
+  window.clearTimeout(outlineTimer);
+  outlineTimer = window.setTimeout(() => { if (isOutlineVisible()) renderMarkdownOutline(); }, 150);
+}
 function renderMarkdownOutline() {
   outlineNavigation = null;
   const list = $("outlineList");
@@ -9438,53 +9666,61 @@ async function openResult(path: string, line: number, column: number, hits = sta
 }
 
 function renderSearchDecorations() {
-  if (activeDocument()?.paged) { searchDecorations?.clear(); activeSearchDecoration?.clear(); return; }
-  if (!searchDecorations || !activeSearchDecoration) return;
-  if (!state.results || state.results.total === 0) {
-    searchDecorations.clear();
+  if (!activeSearchDecoration) return;
+  const doc = activeDocument();
+  const report = state.results;
+  if (!doc?.model || doc.paged || !report?.total) {
+    searchDecorations?.clear();
+    searchDecorations = null;
     activeSearchDecoration.clear();
     return;
   }
-  const doc = activeDocument();
-  const activePath = doc.path || doc.title;
-  const decorations: monaco.editor.IModelDeltaDecoration[] = [];
-  const activeDecorations: monaco.editor.IModelDeltaDecoration[] = [];
-  let index = 0;
-  for (const hit of state.results.hits) {
-    for (const match of hit.matches) {
-      if (hit.path === activePath) {
-        const range = rangeFromMatch(match);
-        const decoration = {
-          range,
-          options: {
-            className: "search-highlight",
-            overviewRuler: {
-              color: "#f59e0b",
-              position: monaco.editor.OverviewRulerLane.Center,
-            },
-            minimap: {
-              color: "#f59e0b",
-              position: monaco.editor.MinimapPosition.Inline,
-            },
-          },
-        };
-        if (index === state.activeResultIndex) {
-          activeDecorations.push({
-            range,
-            options: {
-              className: "search-highlight active-search-highlight",
-              stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
-            },
-          });
-        } else {
-          decorations.push(decoration);
-        }
-      }
-      index += 1;
+  const path = doc.path || doc.title;
+  const version = documentVersion(doc);
+  const rows = flattenSearchReport(report);
+  const activeIndex = state.activeResultIndex;
+  const base = (index: number): monaco.editor.IModelDeltaDecoration => ({
+    range: rangeFromMatch(rows[index].match),
+    options: {
+      className: "search-highlight",
+      overviewRuler: { color: "#f59e0b", position: monaco.editor.OverviewRulerLane.Center },
+      minimap: { color: "#f59e0b", position: monaco.editor.MinimapPosition.Inline },
+    },
+  });
+  if (searchDecorations?.doc !== doc || searchDecorations.model !== doc.model
+    || searchDecorations.report !== report || searchDecorations.total !== report.total || searchDecorations.version !== version) {
+    searchDecorations?.clear();
+    const ids = new globalThis.Map<number, string>();
+    const indices: number[] = [];
+    const model = doc.model;
+    for (let index = 0; index < rows.length; index++) {
+      if (index !== activeIndex && rows[index].path === path) indices.push(index);
     }
+    editor.deltaDecorations([], indices.map(base)).forEach((id, i) => ids.set(indices[i], id));
+    searchDecorations = {
+      doc, model, report, total: report.total, version, activeIndex, ids,
+      clear() {
+        if (!model.isDisposed()) model.deltaDecorations([...ids.values()], []);
+        ids.clear();
+      },
+    };
+  } else if (searchDecorations.activeIndex !== activeIndex) {
+    const previous = searchDecorations.activeIndex;
+    const oldId = searchDecorations.ids.get(activeIndex);
+    const restorePrevious = rows[previous]?.path === path;
+    const ids = editor.deltaDecorations(oldId ? [oldId] : [], restorePrevious ? [base(previous)] : []);
+    searchDecorations.ids.delete(activeIndex);
+    if (restorePrevious) searchDecorations.ids.set(previous, ids[0]);
+    searchDecorations.activeIndex = activeIndex;
   }
-  searchDecorations.set(decorations);
-  activeSearchDecoration.set(activeDecorations);
+  const active = rows[activeIndex];
+  activeSearchDecoration.set(active?.path === path ? [{
+    range: rangeFromMatch(active.match),
+    options: {
+      className: "search-highlight active-search-highlight",
+      stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+    },
+  }] : []);
 }
 
 function rangeFromMatch(match: TextMatchDto) {
@@ -9819,6 +10055,16 @@ function refreshMarkdownResources(root: ParentNode, doc: OpenDocument) {
   });
 }
 
+const headingCache = new WeakMap<OpenDocument, { model: OpenDocument["model"]; source?: string; version: number; items: ReturnType<typeof markdownHeadingLocations> }>();
+function documentHeadings(doc: OpenDocument) {
+  const version = documentVersion(doc);
+  const cached = headingCache.get(doc);
+  if (cached?.version === version && cached.model === doc.model && (doc.model || cached.source === doc.text)) return cached.items;
+  const items = markdownHeadingLocations(documentText(doc));
+  headingCache.set(doc, { model: doc.model, source: doc.model ? undefined : doc.text, version, items });
+  return items;
+}
+
 function markdownHeadingLocations(markdown: string) {
   const lines = markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const headings: Array<{ level: number; text: string; line: number }> = [];
@@ -10059,13 +10305,13 @@ function runEditorLayout() {
   const width = Math.floor(rect.width);
   const height = Math.floor(rect.height);
   if (width > 0 && height > 0) {
-    if (forceRender || width !== editorLayoutWidth || height !== editorLayoutHeight) {
-      editor?.layout({ width, height });
-      editorLayoutWidth = width;
-      editorLayoutHeight = height;
-    }
-  } else if (forceRender) {
-    editor?.layout();
+    if (width === editorLayoutWidth && height === editorLayoutHeight) return;
+    if (!editor) return;
+    editor.layout({ width, height });
+    editorLayoutWidth = width;
+    editorLayoutHeight = height;
+  } else {
+    if (forceRender) editor?.layout();
     editorLayoutWidth = -1;
     editorLayoutHeight = -1;
   }
@@ -10204,7 +10450,7 @@ function syncMarkdownPreviewScroll() {
 
 function markdownScrollAnchors() {
   const preview = $("markdownPreview");
-  const headings = markdownHeadingLocations(documentText(activeDocument()));
+  const headings = documentHeadings(activeDocument());
   const rendered = [...preview.querySelectorAll<HTMLElement>(".markdown-preview-body h1, .markdown-preview-body h2, .markdown-preview-body h3, .markdown-preview-body h4, .markdown-preview-body h5, .markdown-preview-body h6")];
   const sourceMax = Math.max(0, editor.getScrollHeight() - editor.getLayoutInfo().height);
   const targetMax = Math.max(0, preview.scrollHeight - preview.clientHeight);
@@ -11630,6 +11876,7 @@ function commandVisibleInPalette(item: AppCommand) {
   return true;
 }
 
+let quickFiles: { workspace: WorkspaceDto; entries: Array<{ key: string; title: string; detail: string; shortcut: string; action: () => void }> } | undefined;
 function quickOpenEntries() {
   const entries: Array<{ title: string; detail: string; shortcut: string; action: () => void }> = [];
   const seen = new Set<string>();
@@ -11643,10 +11890,19 @@ function quickOpenEntries() {
       action: () => activateDocument(doc.id),
     });
   }
-  for (const item of state.workspace?.items ?? []) {
-    if (item.isDir || seen.has(item.path.toLowerCase())) continue;
-    seen.add(item.path.toLowerCase());
-    entries.push({ title: item.name, detail: item.path, shortcut: "", action: () => void openPath(item.path) });
+  if (state.workspace && quickFiles?.workspace !== state.workspace) {
+    const keys = new Set<string>();
+    const files = [];
+    for (const item of state.workspace.items) {
+      const key = item.path.toLowerCase();
+      if (item.isDir || keys.has(key)) continue;
+      keys.add(key);
+      files.push({ key, title: item.name, detail: item.path, shortcut: "", action: () => void openPath(item.path) });
+    }
+    quickFiles = { workspace: state.workspace, entries: files };
+  }
+  for (const item of state.workspace && quickFiles ? quickFiles.entries : []) {
+    if (!seen.has(item.key)) { seen.add(item.key); entries.push(item); }
   }
   for (const path of state.recentFiles) {
     if (seen.has(path.toLowerCase())) continue;
@@ -12106,6 +12362,11 @@ function draftDocumentSnapshots() {
     }));
 }
 
+let scrollSaveTimer = 0;
+function scheduleScrollSessionSave() {
+  window.clearTimeout(scrollSaveTimer);
+  scrollSaveTimer = window.setTimeout(scheduleSessionSave, 1200);
+}
 function scheduleSessionSave() {
   if (state.restoring) return;
   window.clearTimeout(sessionTimer);
@@ -12121,6 +12382,23 @@ function sessionSaveDelayMs() {
   if (largestDirtyDraft >= 2 * 1024 * 1024) return 1_500;
   if (largestDirtyDraft >= 256 * 1024) return 800;
   return 400;
+}
+
+let serializedDrafts = new globalThis.Map<string, { value: DraftDocumentSnapshot; json: string }>();
+function serializeSessionSnapshot(snapshot: SessionSnapshot) {
+  const { draftDocuments, ...metadata } = snapshot;
+  const retained = new globalThis.Map<string, { value: DraftDocumentSnapshot; json: string }>();
+  const drafts = draftDocuments.map(draft => {
+    let cached = serializedDrafts.get(draft.id);
+    if (!cached || !(Object.keys(draft) as Array<keyof DraftDocumentSnapshot>).every(key => draft[key] === cached!.value[key])) {
+      cached = { value: draft, json: JSON.stringify(draft) };
+    }
+    retained.set(draft.id, cached);
+    return cached.json;
+  });
+  serializedDrafts = retained;
+  // An idle scroll save only serializes the small view/settings payload.
+  return JSON.stringify(metadata).slice(0, -1) + ',"draftDocuments":[' + drafts.join(",") + "]}";
 }
 
 async function saveSession() {
@@ -12215,7 +12493,7 @@ async function saveSession() {
     fileGlob: ($("fileGlobInput") as HTMLInputElement).value || "*.*",
     skipDirs: ($("skipDirsInput") as HTMLInputElement).value || DEFAULT_SKIP_DIRS,
   };
-  const serialized = JSON.stringify(snapshot);
+  const serialized = serializeSessionSnapshot(snapshot);
   const write = sessionWriteQueue.then(() => invoke<void>("save_session", { snapshot: serialized }));
   sessionWriteQueue = write.catch(() => undefined);
   await write;
@@ -12625,10 +12903,10 @@ function currentMarkdownLocation(doc = activeDocument()): MarkdownDocumentLocati
     scroll = captureReadingScroll($("markdownPreview"));
   } else {
     scroll = captureMarkdownScrollAnchor(editor.getScrollTop(), editor.getScrollHeight() - editor.getLayoutInfo().height,
-      markdownHeadingLocations(documentText(doc)).map(heading => editor.getTopForLineNumber(heading.line)));
+      documentHeadings(doc).map(heading => editor.getTopForLineNumber(heading.line)));
   }
   const position = cursor?.focus;
-  const line = position ? position.line + 1 : markdownHeadingLocations(documentText(doc))[scroll.headingIndex]?.line ?? 1;
+  const line = position ? position.line + 1 : documentHeadings(doc)[scroll.headingIndex]?.line ?? 1;
   return { mode, line, column: position ? position.ch + 1 : 1, cursor, scroll };
 }
 
@@ -12672,7 +12950,7 @@ async function restoreMarkdownLocation(doc: OpenDocument, location: MarkdownDocu
       restoreReadingScroll($("markdownPreview"), location.scroll);
     } else {
       editor.setScrollTop(restoreMarkdownScrollAnchor(location.scroll, editor.getScrollHeight() - editor.getLayoutInfo().height,
-        markdownHeadingLocations(documentText(doc)).map(heading => editor.getTopForLineNumber(heading.line))));
+        documentHeadings(doc).map(heading => editor.getTopForLineNumber(heading.line))));
       if (mode === "split") syncMarkdownPreviewScroll();
     }
     scheduleOutlineActiveHeading();
@@ -12727,7 +13005,7 @@ async function revealMarkdownAnchor(anchor: string) {
     if (doc.markdownEditMode === "split") {
       const index = [...body.querySelectorAll(":scope > :is(h1,h2,h3,h4,h5,h6)")].indexOf(target);
       if (index >= 0) {
-        const line = markdownHeadingLocations(documentText(doc))[index]?.line;
+        const line = documentHeadings(doc)[index]?.line;
         if (line) editor.setPosition({ lineNumber: line, column: 1 });
       }
     }
@@ -12745,7 +13023,7 @@ async function revealMarkdownAnchor(anchor: string) {
   const headings = [...parsed.querySelectorAll(".markdown-body > :is(h1,h2,h3,h4,h5,h6)")];
   const index = headings.findIndex((heading) => heading.id === anchor || heading.textContent === anchor);
   if (index < 0) { log(`未找到标题：${anchor}`); return; }
-  const line = markdownHeadingLocations(documentText(doc))[index]?.line ?? 1;
+  const line = documentHeadings(doc)[index]?.line ?? 1;
   editor.setPosition({ lineNumber: line, column: 1 }); editor.revealLineInCenter(line);
   if (doc.markdownEditMode === "wysiwyg") (await ensureMarkdownEditor(doc))?.revealHeading(index);
 }
@@ -13174,7 +13452,7 @@ function bindWorkbenchActions() {
   }, 0));
   $("markdownPreview").addEventListener("scroll", () => {
     syncMarkdownSourceScroll();
-    if (!pendingMarkdownLocation && isReadingDocument()) scheduleSessionSave();
+    if (!pendingMarkdownLocation && isReadingDocument()) scheduleScrollSessionSave();
   }, { passive: true });
 }
 
@@ -13284,12 +13562,12 @@ async function openSideEditor() {
   });
   sideDocumentId = doc.id;
   sideBookmarkDecorations = sideEditor.editor.createDecorationsCollection();
-  sideEditor.editor.onDidChangeCursorPosition(renderChrome);
+  sideEditor.editor.onDidChangeCursorPosition(scheduleCursorStatus);
   sideEditor.editor.onDidBlurEditorWidget(() => {
     const current = state.documents.find((item) => item.id === sideDocumentId);
     if (current) saveOnFocusChange(current);
   });
-  sideEditor.editor.onDidChangeCursorSelection(() => renderDocumentStatus());
+  sideEditor.editor.onDidChangeCursorSelection(scheduleCursorStatus);
   applyEditorPerformanceProfile(doc, sideEditor.editor);
   renderBookmarkDecorations();
   sideEditor.setSync(editor, sideScrollSync);
@@ -13485,3 +13763,5 @@ async function checkActiveMarkdownLinks() {
   }
   await panel.closed;
 }
+
+bootstrap();

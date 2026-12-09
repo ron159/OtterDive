@@ -4,17 +4,7 @@ export function regexReplacementAt(
   lineText?: string, column = 1,
 ) {
   if (!replacement.includes("$")) return replacement;
-  // Match Monaco TextModelSearch's scope: only expressions containing a literal
-  // newline or an unescaped \n, \r or \W are evaluated across lines.
-  let multiline = false;
-  for (let index = 0; index < query.length; index++) {
-    if (query[index] === "\n") multiline = true;
-    if (query[index] === "\\") {
-      index++;
-      if (["n", "r", "W"].includes(query[index])) multiline = true;
-    }
-  }
-  const pattern = new RegExp(query, `${matchCase ? "" : "i"}${multiline ? "m" : ""}uy`);
+  const { pattern, multiline } = replacementPattern(query, matchCase);
   let scope = source;
   pattern.lastIndex = start;
   if (!multiline) {
@@ -42,4 +32,21 @@ export function regexReplacementAt(
     if (digits!.length === 2 && first > 0 && first < captures.length) return (captures[first] ?? "") + digits![1];
     return token;
   });
+}
+
+let cached: { query: string; matchCase: boolean; pattern: RegExp; multiline: boolean } | undefined;
+function replacementPattern(query: string, matchCase: boolean) {
+  if (cached?.query === query && cached.matchCase === matchCase) return cached;
+  // Match Monaco TextModelSearch's scope: only expressions containing a literal
+  // newline or an unescaped \n, \r or \W are evaluated across lines.
+  let multiline = false;
+  for (let index = 0; index < query.length; index++) {
+    if (query[index] === "\n") multiline = true;
+    if (query[index] === "\\") {
+      index++;
+      if (["n", "r", "W"].includes(query[index])) multiline = true;
+    }
+  }
+  const pattern = new RegExp(query, `${matchCase ? "" : "i"}${multiline ? "m" : ""}uy`);
+  return cached = { query, matchCase, pattern, multiline };
 }

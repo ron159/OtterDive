@@ -21,6 +21,7 @@ pub struct AnalyseRunInput<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyseRunOutput {
+    pub line_index: Arc<LineIndex>,
     pub result: AnalyseResult,
     pub pattern_results: Vec<PatternResult>,
 }
@@ -114,6 +115,57 @@ impl AnalyseEngine {
         self.execute(input, Some(previous), Some(search_revisions), cancel)
     }
 
+    /// Restyle or reorder enabled results from the same immutable source. A new
+    /// or changed search must use run_incremental with the source text instead.
+    pub fn restyle_cached(
+        &self,
+        previous: &AnalyseRunOutput,
+        patterns: &[AnalysePattern],
+        run_id: u64,
+        pattern_revision: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<AnalyseRunOutput>, AnalyseRunError> {
+        validate_pattern_ids(patterns)?;
+        check_cancelled(cancel)?;
+        let enabled: HashMap<_, _> = previous
+            .pattern_results
+            .iter()
+            .map(|p| (p.pattern_id, p))
+            .collect();
+        let Some(pattern_results) = patterns
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| enabled.get(&p.id).map(|r| (**r).clone()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let lines = merge_with_lines(patterns, &pattern_results, cancel, |line| {
+            let index = previous
+                .result
+                .lines
+                .binary_search_by_key(&line, |l| l.source_line)
+                .ok()?;
+            Some(previous.result.lines[index].text.as_str())
+        })?;
+        Ok(Some(AnalyseRunOutput {
+            line_index: Arc::clone(&previous.line_index),
+            result: AnalyseResult {
+                run_id,
+                document_id: previous.result.document_id,
+                document_revision: previous.result.document_revision,
+                pattern_revision,
+                total_matches: pattern_results.iter().map(|p| p.matches.len()).sum(),
+                pattern_errors: pattern_results
+                    .iter()
+                    .filter_map(|p| p.error.clone())
+                    .collect(),
+                lines,
+            },
+            pattern_results,
+        }))
+    }
+
     pub fn clear_compile_cache(&self) {
         self.compile_cache
             .lock()
@@ -138,7 +190,13 @@ impl AnalyseEngine {
         validate_pattern_ids(input.patterns)?;
         check_cancelled(cancel)?;
         self.prune_compile_cache(input.patterns);
-        let line_index = LineIndex::new(input.text);
+        let previous = previous.filter(|output| {
+            output.result.document_id == input.document_id
+                && output.result.document_revision == input.document_revision
+        });
+        let line_index = previous
+            .map(|output| Arc::clone(&output.line_index))
+            .unwrap_or_else(|| Arc::new(LineIndex::new(input.text)));
         let mut pattern_results = Vec::with_capacity(input.patterns.len());
         let reusable_results: HashMap<_, _> = previous
             .filter(|previous| {
@@ -154,11 +212,8 @@ impl AnalyseEngine {
             })
             .unwrap_or_default();
 
-        for pattern in input.patterns {
+        let search = |pattern: &AnalysePattern| {
             check_cancelled(cancel)?;
-            if !pattern.enabled {
-                continue;
-            }
             let search_revision = search_revisions
                 .and_then(|revisions| revisions.get(&pattern.id).copied())
                 .unwrap_or(input.pattern_revision);
@@ -166,8 +221,7 @@ impl AnalyseEngine {
                 .get(&pattern.id)
                 .filter(|previous| previous.search_revision == search_revision)
             {
-                pattern_results.push((*previous).clone());
-                continue;
+                return Ok((*previous).clone());
             }
 
             let result = match self.compile_pattern(pattern) {
@@ -195,7 +249,35 @@ impl AnalyseEngine {
                     search_revision,
                 },
             };
-            pattern_results.push(result);
+            Ok(result)
+        };
+        let enabled = input.patterns.iter().filter(|p| p.enabled);
+        if input.text.len() >= 4 * 1024 * 1024 && enabled.clone().count() > 1 {
+            let mut error = None;
+            crate::parallel::ordered(
+                enabled,
+                crate::parallel::worker_count(),
+                |p, _, send| {
+                    send(search(p));
+                },
+                |result| match result {
+                    Ok(result) => {
+                        pattern_results.push(result);
+                        true
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        false
+                    }
+                },
+            );
+            if let Some(e) = error {
+                return Err(e);
+            }
+        } else {
+            for pattern in enabled {
+                pattern_results.push(search(pattern)?);
+            }
         }
 
         let lines = merge_pattern_results(
@@ -215,6 +297,7 @@ impl AnalyseEngine {
             .collect();
 
         Ok(AnalyseRunOutput {
+            line_index,
             result: AnalyseResult {
                 run_id: input.run_id,
                 document_id: input.document_id,
@@ -276,6 +359,17 @@ pub fn merge_pattern_results(
     pattern_results: &[PatternResult],
     cancel: &CancellationToken,
 ) -> Result<Vec<MergedLineResult>, AnalyseRunError> {
+    merge_with_lines(patterns, pattern_results, cancel, |line| {
+        line_index.line_text(text, line)
+    })
+}
+
+fn merge_with_lines<'a>(
+    patterns: &[AnalysePattern],
+    pattern_results: &[PatternResult],
+    cancel: &CancellationToken,
+    line_text: impl Fn(usize) -> Option<&'a str>,
+) -> Result<Vec<MergedLineResult>, AnalyseRunError> {
     let results_by_id: HashMap<_, _> = pattern_results
         .iter()
         .map(|result| (result.pattern_id, result))
@@ -292,8 +386,8 @@ pub fn merge_pattern_results(
             for span in &raw_match.line_spans {
                 let line_matches = merged.entry(span.line).or_default();
                 if let Some(line_match) = line_matches
-                    .iter_mut()
-                    .find(|line_match| line_match.pattern_id == pattern.id)
+                    .last_mut()
+                    .filter(|line_match| line_match.pattern_id == pattern.id)
                 {
                     line_match.spans.push(span.clone());
                 } else {
@@ -309,10 +403,7 @@ pub fn merge_pattern_results(
     let mut lines = Vec::with_capacity(merged.len());
     for (source_line, matches) in merged {
         check_cancelled(cancel)?;
-        let line_text = line_index
-            .line_text(text, source_line)
-            .unwrap_or_default()
-            .to_owned();
+        let line_text = line_text(source_line).unwrap_or_default().to_owned();
         let styled_segments = resolve_line_styles(&line_text, &matches, patterns);
         lines.push(MergedLineResult {
             source_line,

@@ -25,11 +25,9 @@ function markdownProseMask(text: string) {
   mask = mask.replace(/\$\$[\s\S]*?\$\$|(?<!\\)\$(?:\\.|[^$\\\r\n])+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/g, blank);
   mask = mask.replace(/^(?:[ \t]*>[ \t]*|[ \t]*(?:[-+*]|\d+[.)])[ \t]+)*[ \t]{0,3}\[[^\]\r\n]+\]:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*/gm, blank);
 
-  const characters = mask.split("");
+  const protectedRanges: Array<[number, number]> = [];
   function protect(start: number, end: number) {
-    for (let index = start; index < end; index++) {
-      if (characters[index] !== "\r" && characters[index] !== "\n") characters[index] = " ";
-    }
+    if (end > start) protectedRanges.push([start, end]);
   }
   function visit(tokens: Token[], offset: number) {
     for (const token of tokens) {
@@ -68,7 +66,9 @@ function markdownProseMask(text: string) {
   visit(lexer.inlineTokens(text), 0);
   const htmlStack: Array<{ name: string; start: number }> = [];
   const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
-  for (const tag of characters.join("").matchAll(/<(\/?)([a-z][\w:-]*)(?=\s|\/?>)(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
+  mask = applyProtectedRanges();
+  protectedRanges.length = 0;
+  for (const tag of mask.matchAll(/<(\/?)([a-z][\w:-]*)(?=\s|\/?>)(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
     const name = tag[2].toLowerCase();
     protect(tag.index, tag.index + tag[0].length);
     if (tag[1]) {
@@ -83,7 +83,22 @@ function markdownProseMask(text: string) {
     }
   }
   for (const tag of htmlStack) protect(tag.start, mask.length);
-  return characters.join("");
+  return applyProtectedRanges();
+
+  function applyProtectedRanges() {
+    if (!protectedRanges.length) return mask;
+    protectedRanges.sort((a, b) => a[0] - b[0]);
+    const pieces: string[] = [];
+    let at = 0;
+    for (const [start, end] of protectedRanges) {
+      if (end <= at) continue;
+      if (start > at) pieces.push(mask.slice(at, start));
+      pieces.push(blank(mask.slice(Math.max(at, start), end)));
+      at = end;
+    }
+    pieces.push(mask.slice(at));
+    return pieces.join("");
+  }
 }
 
 /** Source offsets let callers apply only edits inside a selection, with full Markdown context. */

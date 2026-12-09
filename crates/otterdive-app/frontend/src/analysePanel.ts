@@ -1,3 +1,4 @@
+import { utf16ColumnAtByte } from "./utf8Offsets";
 import { selectedResultLineIndices, type PinnedResultInput } from "./pinnedSearchResult";
 import { invoke } from "@tauri-apps/api/core";
 import * as monaco from "monaco-editor/editor";
@@ -181,6 +182,8 @@ export function createAnalysePanel(
   const resultDocumentIds = new Set<number>();
   let latestResult: AnalyseRunResponse | null = null;
   let resultMapping: ResultLineMapping[] = [];
+  const sourceRanges = new Map<number, [number, number]>();
+  const prefixLengths: number[] = [];
   let currentProfilePath: string | null = null;
   let boundResultPath: string | null = null;
   let activeRunId: number | null = null;
@@ -216,6 +219,7 @@ export function createAnalysePanel(
     scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
   });
   const resultDecorations = resultEditor.createDecorationsCollection();
+  const activeFindDecoration = resultEditor.createDecorationsCollection();
   const resultFindDecorations = resultEditor.createDecorationsCollection();
   const resultSelectionDecorations = resultEditor.createDecorationsCollection();
   resultEditor.onDidChangeCursorSelection(() => {
@@ -673,7 +677,7 @@ export function createAnalysePanel(
       });
       if (mode === "replace") patterns.splice(0, patterns.length, ...parsed.patterns);
       else if (mode === "prepend") patterns.unshift(...parsed.patterns);
-      else patterns.push(...parsed.patterns);
+      else for (const pattern of parsed.patterns) patterns.push(pattern);
       nextPatternId = parsed.nextPatternId;
       selectedPatternId = parsed.patterns[0]?.id ?? patterns[0]?.id ?? null;
       const selectedPattern = patterns.find((pattern) => pattern.id === selectedPatternId);
@@ -819,16 +823,16 @@ export function createAnalysePanel(
             line.sourceDocumentTitle = documentSnapshot.title;
             line.sourceDocumentPath = documentSnapshot.path;
           }
-          combined.lines.push(...result.lines);
+          for (const line of result.lines) combined.lines.push(line);
           combined.totalMatches += result.totalMatches;
           combined.totalLines += result.totalLines;
           for (const item of result.patternHits) {
             combinedHits.set(item.patternId, (combinedHits.get(item.patternId) ?? 0) + item.hits);
           }
-          combined.patternErrors.push(...result.patternErrors.map((item) => ({
+          for (const item of result.patternErrors) combined.patternErrors.push({
             ...item,
             message: `${documentSnapshot.title}: ${item.message}`,
-          })));
+          });
           completedDocuments += 1;
           completedDocumentIds.add(documentSnapshot.id);
         } catch (error) {
@@ -928,6 +932,7 @@ export function createAnalysePanel(
     const resultToken = result.resultToken;
     if (!resultToken) return true;
     let offset = result.lines.length;
+    let yielded = performance.now();
     try {
       while (offset < result.totalLines) {
         if (!isCurrent()) {
@@ -936,12 +941,15 @@ export function createAnalysePanel(
         }
         setStatus(`正在接收结果 ${offset}/${result.totalLines} 行…`);
         const chunk = await invoke<AnalyseResultChunk>("read_analyse_result_chunk", {
-          request: { resultToken, offset, limit: 2_000 },
+          request: { resultToken, offset, limit: 10_000 },
         });
-        result.lines.push(...chunk.lines);
+        for (const line of chunk.lines) result.lines.push(line);
         offset = chunk.nextOffset;
         if (chunk.done) break;
-        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        if (performance.now() - yielded >= 50) {
+          await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+          yielded = performance.now();
+        }
       }
       result.resultToken = null;
       return isCurrent();
@@ -964,6 +972,8 @@ export function createAnalysePanel(
     const showLines = input("show-lines").checked;
     const renderedLines: string[] = [];
     resultMapping = [];
+    sourceRanges.clear();
+    prefixLengths.length = 0;
     const decorations: monaco.editor.IModelDeltaDecoration[] = [];
     const styleClasses = new Map<string, string>();
     const styleRules: string[] = [];
@@ -976,6 +986,11 @@ export function createAnalysePanel(
 
     latestResult.lines.forEach((line, index) => {
       const prefix = resultLinePrefix(line, showLines, documentCount, sourceLineDigits);
+      prefixLengths.push(prefix.length);
+      const id = line.sourceDocumentId ?? latestResult?.documentId ?? 0;
+      const range = sourceRanges.get(id);
+      if (range) range[1] = index + 1;
+      else sourceRanges.set(id, [index, index + 1]);
       renderedLines.push(prefix + line.text);
       resultMapping.push({
         resultLine: index + 1,
@@ -1064,6 +1079,7 @@ export function createAnalysePanel(
           match.endLine,
           resultPrefixLength(match.endLine) + match.endColumn,
         ));
+        resultFindDecorations.set(resultFindMatches.map(range => ({ range, options: { inlineClassName: "analyse-result-find-match" } })));
         resultFindSignature = signature;
         activeResultFindIndex = direction > 0 ? -1 : 0;
       } catch (error) {
@@ -1089,22 +1105,10 @@ export function createAnalysePanel(
   }
 
   function resultPrefixLength(lineNumber: number) {
-    if (!latestResult) return 0;
-    const line = latestResult.lines[lineNumber - 1];
-    return line ? resultLinePrefix(line, input("show-lines").checked).length : 0;
+    return prefixLengths[lineNumber - 1] ?? 0;
   }
 
-  function resultLinePrefix(
-    line: AnalyseLine,
-    showLines: boolean,
-    documentCount = latestResult
-      ? latestResult.documentCount ?? new Set(
-        latestResult.lines.map((item) => item.sourceDocumentId ?? latestResult?.documentId),
-      ).size
-      : 1,
-    digits = String(
-      latestResult?.lines.reduce((maximum, item) => Math.max(maximum, item.sourceLine), 1) ?? 1,
-    ).length,
+  function resultLinePrefix(line: AnalyseLine, showLines: boolean, documentCount: number, digits: number,
   ) {
     const documentPrefix = documentCount > 1 ? `[${line.sourceDocumentTitle || "未命名"}] ` : "";
     if (!showLines) return documentPrefix;
@@ -1112,17 +1116,11 @@ export function createAnalysePanel(
   }
 
   function renderResultFindDecorations() {
-    resultFindDecorations.set(resultFindMatches.map((range, index) => ({
-      range,
-      options: {
-        inlineClassName: index === activeResultFindIndex
-          ? "analyse-result-find-active"
-          : "analyse-result-find-match",
-      },
-    })));
+    activeFindDecoration.set([{ range: resultFindMatches[activeResultFindIndex], options: { inlineClassName: "analyse-result-find-active" } }]);
   }
 
   function clearResultFindDecorations() {
+    activeFindDecoration.clear();
     resultFindDecorations.clear();
   }
 
@@ -1152,19 +1150,17 @@ export function createAnalysePanel(
   function syncSourceLine(sourceLine: number) {
     if (!input("scroll-sync").checked || syncingFromResult || resultMapping.length === 0) return;
     const activeDocumentId = host.getDocument().id;
-    const candidates = resultMapping
-      .map((mapping, index) => ({ mapping, index }))
-      .filter(({ mapping }) => mapping.sourceDocumentId === activeDocumentId);
-    if (candidates.length === 0) return;
-    let closest = candidates[0];
-    for (const candidate of candidates.slice(1)) {
-      if (
-        Math.abs(candidate.mapping.sourceLine - sourceLine)
-        < Math.abs(closest.mapping.sourceLine - sourceLine)
-      ) closest = candidate;
+    const range = sourceRanges.get(activeDocumentId);
+    if (!range) return;
+    let [low, high] = range;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (resultMapping[mid].sourceLine < sourceLine) low = mid + 1;
+      else high = mid;
     }
+    if (low > range[0] && (low === range[1] || sourceLine - resultMapping[low - 1].sourceLine <= resultMapping[low].sourceLine - sourceLine)) low--;
     syncingFromSource = true;
-    resultEditor.revealLineInCenterIfOutsideViewport(closest.index + 1);
+    resultEditor.revealLineInCenterIfOutsideViewport(low + 1);
     queueMicrotask(() => { syncingFromSource = false; });
   }
 
@@ -1397,6 +1393,8 @@ export function createAnalysePanel(
 
   function clearResultModel() {
     resultMapping = [];
+    sourceRanges.clear();
+    prefixLengths.length = 0;
     styleElement.textContent = "";
     resultDecorations.clear();
     clearResultFind();
@@ -1523,19 +1521,6 @@ function searchTypeLabel(type: AnalyseSearchType) {
     case "regexMultiline": return "跨行正则";
     default: return "普通";
   }
-}
-
-function utf16ColumnAtByte(text: string, byteOffset: number) {
-  const encoder = new TextEncoder();
-  let bytes = 0;
-  let utf16Units = 0;
-  for (const character of text) {
-    const nextBytes = bytes + encoder.encode(character).length;
-    if (nextBytes > byteOffset) break;
-    bytes = nextBytes;
-    utf16Units += character.length;
-  }
-  return utf16Units + 1;
 }
 
 function styleRule(className: string, segment: StyledSegment) {

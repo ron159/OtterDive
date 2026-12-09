@@ -17,7 +17,7 @@ const source = fs.readFileSync(new URL("../src/main.ts", import.meta.url), "utf8
 const ast = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const functionNames = new Set([
   "replaceCurrentFile", "replaceAllCurrentFile", "replaceOpenDocuments",
-  "currentReplaceContext", "currentReplaceMatchIndex", "modelMatches", "matchAllowed",
+  "currentReplaceContext", "currentReplaceMatchIndex", "modelMatches", "matchAllowed", "wholeWordMatch",
   "activeSearchSelectionRange", "rangeContainsRange", "comparePosition", "isWordChar",
   "rangeFromMatch", "replacementForMatch", "getSearchMode", "setSearchMode",
   "editorSearchQuery", "translateExtended", "initialSearchResultIndex",
@@ -101,6 +101,7 @@ function setup({ text, query, replacement, mode = "regex", matchCase = true, who
     id: index + 1, title: `sample-${index + 1}.txt`, readOnly: false, model: textModel(value),
   }));
   const context = vm.createContext({
+    flattenedReports: new WeakMap(),
     monaco: { Range, editor: { EndOfLinePreference: { TextDefined: 0, LF: 1, CRLF: 2 } } },
     regexReplacementAt,
     currentSearchSelectionDocumentId: 0,

@@ -72,29 +72,169 @@ pub struct ReplaceOutcome {
     pub matches: Vec<TextMatch>,
 }
 
-pub(crate) struct SearchMatcher {
+pub struct SearchMatcher {
     pattern: Regex,
+    literal: Option<memchr::memmem::Finder<'static>>,
+    ascii_anchor: Option<usize>,
     whole_word: bool,
 }
 
 impl SearchMatcher {
-    pub(crate) fn new(query: &str, options: &SearchOptions) -> Result<Self, SearchError> {
+    pub fn new(query: &str, options: &SearchOptions) -> Result<Self, SearchError> {
+        let pattern = compile_pattern(query, options)?;
+        let needle = match options.mode {
+            SearchMode::Literal => Some(query.to_owned()),
+            SearchMode::Extended => Some(translate_extended(query)),
+            SearchMode::Regex => None,
+        };
+        let literal = needle
+            .as_ref()
+            .filter(|s| options.match_case || s.is_ascii())
+            .map(|s| memchr::memmem::Finder::new(s).into_owned());
+        let ascii_anchor = literal
+            .as_ref()
+            .filter(|_| !options.match_case)
+            .map(|finder| {
+                finder
+                    .needle()
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, byte)| !b" etaoinshr".contains(&byte.to_ascii_lowercase()))
+                    .unwrap()
+                    .0
+            });
         Ok(Self {
-            pattern: compile_pattern(query, options)?,
+            pattern,
+            literal,
+            ascii_anchor,
             whole_word: options.whole_word,
         })
     }
 
-    pub(crate) fn find_all(&self, text: &str) -> Vec<TextMatch> {
-        let ranges = self.matching_ranges(text);
-        if ranges.is_empty() {
-            return Vec::new();
+    fn raw_ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let mut regex = None;
+        let mut sensitive = None;
+        let mut folded = None;
+        let mut next = 0;
+        let mut needle = &[][..];
+        let anchor = self.ascii_anchor.unwrap_or(0);
+        if let Some(finder) = &self.literal {
+            needle = finder.needle();
+            if self.ascii_anchor.is_none() {
+                sensitive = Some(finder.find_iter(text.as_bytes()));
+            } else if !needle
+                .iter()
+                .any(|b| matches!(b.to_ascii_lowercase(), b'k' | b's'))
+                || text.is_ascii()
+            {
+                // Unicode simple folding also matches Kelvin sign and long s.
+                let byte = needle[anchor];
+                folded = Some(memchr::memchr2_iter(
+                    byte.to_ascii_lowercase(),
+                    byte.to_ascii_uppercase(),
+                    text.as_bytes(),
+                ));
+            }
         }
+        if sensitive.is_none() && folded.is_none() {
+            regex = Some(self.pattern.find_iter(text));
+        }
+        std::iter::from_fn(move || {
+            if let Some(iter) = &mut sensitive {
+                return iter.next().map(|start| (start, start + needle.len()));
+            }
+            if let Some(iter) = &mut folded {
+                for at in iter {
+                    if at < next + anchor {
+                        continue;
+                    }
+                    let start = at - anchor;
+                    let end = start + needle.len();
+                    if text
+                        .as_bytes()
+                        .get(start..end)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+                    {
+                        next = end;
+                        return Some((start, end));
+                    }
+                }
+                return None;
+            }
+            regex.as_mut()?.next().map(|m| (m.start(), m.end()))
+        })
+    }
 
-        let line_index = LineIndex::new(text);
-        ranges
-            .into_iter()
-            .map(|(start, end)| line_index.match_from_range(text, start, end))
+    pub(crate) fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.raw_ranges(text).filter(|&(start, end)| {
+            start != end && (!self.whole_word || is_whole_word(text, start, end))
+        })
+    }
+
+    pub(crate) fn visit_literal_window(
+        &self,
+        text: &str,
+        start: usize,
+        stop: usize,
+        visit: impl FnMut(TextMatch) -> bool,
+    ) -> usize {
+        let mut consumed = start;
+        let ranges = self
+            .raw_ranges(&text[start..])
+            .map(|(s, e)| (start + s, start + e))
+            .take_while(|&(s, _)| s < stop)
+            .filter(|&(s, e)| {
+                consumed = e;
+                s != e && (!self.whole_word || is_whole_word(text, s, e))
+            });
+        Self::bounded_ranges(text, ranges, visit);
+        consumed
+    }
+
+    /// An ASCII literal in UTF-8 or GBK has the same raw bytes. UTF-16 and
+    /// Unicode case folding require the selected decoder to establish a miss.
+    pub(crate) fn definite_miss(&self, bytes: &[u8]) -> bool {
+        let Some(finder) = &self.literal else {
+            return false;
+        };
+        if bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]) {
+            return false;
+        }
+        let needle = finder.needle();
+        let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
+        if !needle.is_ascii() {
+            // Lossy decoding can introduce U+FFFD even when its raw UTF-8
+            // encoding does not occur. Unmarked non-UTF-8 text can be GBK.
+            if !bom || memchr::memmem::find(needle, "�".as_bytes()).is_some() {
+                return false;
+            }
+        }
+        let Some(anchor) = self.ascii_anchor else {
+            return finder.find(bytes).is_none();
+        };
+        // Kelvin sign and long s also fold to ASCII k and s, including after
+        // legacy decoding. Only rule these needles out directly on ASCII input.
+        if needle
+            .iter()
+            .any(|b| matches!(b.to_ascii_lowercase(), b'k' | b's'))
+            && !bytes.is_ascii()
+        {
+            return false;
+        }
+        let byte = needle[anchor];
+        !memchr::memchr2_iter(byte.to_ascii_lowercase(), byte.to_ascii_uppercase(), bytes).any(
+            |i| {
+                i.checked_sub(anchor)
+                    .and_then(|s| bytes.get(s..s + needle.len()))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+            },
+        )
+    }
+
+    pub(crate) fn find_all(&self, text: &str) -> Vec<TextMatch> {
+        let mut cursor = IncrementalLineCursor::default();
+        self.ranges(text)
+            .map(|(start, end)| cursor.match_from_range(text, start, end))
             .collect()
     }
 
@@ -102,12 +242,12 @@ impl SearchMatcher {
         &self,
         source: &str,
         logical_newlines: bool,
-        mut visit: impl FnMut(TextMatch) -> bool,
+        visit: impl FnMut(TextMatch) -> bool,
     ) {
         // Editor searches can use LF for a logical line break. Keep raw source offsets
         // and previews, and allocate the alternate view only for newline-aware queries.
         let normalized;
-        let text = if logical_newlines && source.contains('\r') {
+        let text = if logical_newlines && memchr::memchr(b'\r', source.as_bytes()).is_some() {
             let mut value = String::with_capacity(source.len());
             let mut last = 0;
             for (offset, _) in source.match_indices('\r') {
@@ -137,19 +277,22 @@ impl SearchMatcher {
             }
             offset + removed
         };
-        let index = LineIndex::new(source);
+        Self::bounded_ranges(
+            source,
+            self.ranges(text)
+                .map(|(s, e)| (source_offset(s), source_offset(e))),
+            visit,
+        );
+    }
+    fn bounded_ranges(
+        source: &str,
+        ranges: impl Iterator<Item = (usize, usize)>,
+        mut visit: impl FnMut(TextMatch) -> bool,
+    ) {
+        let mut cursor = IncrementalLineCursor::default();
         let (mut counted_offset, mut counted_units) = (0, 0);
-        for mat in self.pattern.find_iter(text) {
-            if mat.start() == mat.end()
-                || (self.whole_word && !is_whole_word(text, mat.start(), mat.end()))
-            {
-                continue;
-            }
-            let start = source_offset(mat.start());
-            let end = source_offset(mat.end());
-            let line_idx = index.starts.partition_point(|offset| *offset <= start) - 1;
-            let line_start = index.starts[line_idx];
-            let line_end = index.line_end(source, line_idx);
+        for (start, end) in ranges {
+            let (line_idx, line_start, line_end) = cursor.locate(source, start);
             let mut preview_start = start.saturating_sub(1024).clamp(line_start, line_end);
             while !source.is_char_boundary(preview_start) {
                 preview_start += 1;
@@ -167,15 +310,15 @@ impl SearchMatcher {
                 counted_offset = line_start;
                 counted_units = 0;
             }
-            counted_units += source[counted_offset..preview_start].encode_utf16().count();
+            counted_units += utf16_len(&source[counted_offset..preview_start]);
             counted_offset = preview_start;
-            let column = counted_units + source[preview_start..start].encode_utf16().count() + 1;
+            let column = counted_units + utf16_len(&source[preview_start..start]) + 1;
             let end_position = (matched_end < end).then(|| {
-                let end_idx = index.starts.partition_point(|offset| *offset <= end) - 1;
+                let (end_idx, end_start, _) = cursor.locate(source, end);
                 let end_column = if end_idx == line_idx {
-                    column + source[start..end].encode_utf16().count()
+                    column + utf16_len(&source[start..end])
                 } else {
-                    source[index.starts[end_idx]..end].encode_utf16().count() + 1
+                    utf16_len(&source[end_start..end]) + 1
                 };
                 (end_idx + 1, end_column)
             });
@@ -192,15 +335,6 @@ impl SearchMatcher {
                 break;
             }
         }
-    }
-
-    fn matching_ranges(&self, text: &str) -> Vec<(usize, usize)> {
-        self.pattern
-            .find_iter(text)
-            .filter(|mat| mat.start() != mat.end())
-            .filter(|mat| !self.whole_word || is_whole_word(text, mat.start(), mat.end()))
-            .map(|mat| (mat.start(), mat.end()))
-            .collect()
     }
 }
 
@@ -275,25 +409,12 @@ pub(crate) fn bounded_replace_with_matcher(
     max_bytes: usize,
     max_matches: usize,
 ) -> Option<ReplaceOutcome> {
-    let index = LineIndex::new(text);
+    let mut cursor = IncrementalLineCursor::default();
     let mut matches = Vec::new();
     let mut replacements = Vec::new();
     let mut retained = text.len();
-    // Expand captures against the complete source, preserving anchors and word boundaries.
-    for captures in matcher.pattern.captures_iter(text) {
-        let mat = captures.get(0).expect("capture zero exists");
-        if mat.start() == mat.end()
-            || (matcher.whole_word && !is_whole_word(text, mat.start(), mat.end()))
-        {
-            continue;
-        }
-        let mut expanded = String::new();
-        if options.mode == SearchMode::Regex {
-            captures.expand(replacement, &mut expanded);
-        } else {
-            expanded = normalized_replacement(replacement, options);
-        }
-        let location = index.match_from_range(text, mat.start(), mat.end());
+    let mut add = |start, end, expanded: String| {
+        let location = cursor.match_from_range(text, start, end);
         retained = retained
             .saturating_add(location.line_text.len())
             .saturating_add(location.matched_text.len())
@@ -303,6 +424,25 @@ pub(crate) fn bounded_replace_with_matcher(
         }
         matches.push(location);
         replacements.push(expanded);
+        Some(())
+    };
+    if options.mode == SearchMode::Regex && replacement.contains('$') {
+        for captures in matcher.pattern.captures_iter(text) {
+            let mat = captures.get(0).unwrap();
+            if mat.is_empty()
+                || (matcher.whole_word && !is_whole_word(text, mat.start(), mat.end()))
+            {
+                continue;
+            }
+            let mut expanded = String::new();
+            captures.expand(replacement, &mut expanded);
+            add(mat.start(), mat.end(), expanded)?;
+        }
+    } else {
+        let replacement = normalized_replacement(replacement, options);
+        for (start, end) in matcher.ranges(text) {
+            add(start, end, replacement.clone())?;
+        }
     }
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -382,36 +522,47 @@ fn compile_pattern(query: &str, options: &SearchOptions) -> Result<Regex, Search
         .map_err(|err| SearchError::InvalidRegex(err.to_string()))
 }
 
-struct LineIndex {
-    starts: Vec<usize>,
+fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
-impl LineIndex {
-    fn new(text: &str) -> Self {
-        let mut starts = vec![0];
+#[derive(Default)]
+struct IncrementalLineCursor {
+    line: usize,
+    start: usize,
+    scanned: usize,
+    end: Option<usize>,
+}
+
+impl IncrementalLineCursor {
+    fn locate(&mut self, text: &str, at: usize) -> (usize, usize, usize) {
         let bytes = text.as_bytes();
-        for (idx, byte) in bytes.iter().copied().enumerate() {
-            if byte == b'\n' || (byte == b'\r' && bytes.get(idx + 1) != Some(&b'\n')) {
-                starts.push(idx + 1);
+        if !self.end.is_some_and(|end| at <= end) {
+            for i in memchr::memchr2_iter(b'\n', b'\r', &bytes[self.scanned..at]) {
+                let i = self.scanned + i;
+                if bytes[i] == b'\n' || bytes.get(i + 1) != Some(&b'\n') {
+                    self.line += 1;
+                    self.start = i + 1;
+                    self.end = None;
+                }
             }
         }
-        Self { starts }
+        self.scanned = at;
+        let end = *self.end.get_or_insert_with(|| {
+            self.start
+                + memchr::memchr2(b'\r', b'\n', &bytes[self.start..])
+                    .unwrap_or(bytes.len() - self.start)
+        });
+        (self.line, self.start, end)
     }
 
-    fn line_end(&self, text: &str, line_idx: usize) -> usize {
-        let start = self.starts[line_idx];
-        let next = self.starts.get(line_idx + 1).copied().unwrap_or(text.len());
-        start + text[start..next].trim_end_matches(['\r', '\n']).len()
-    }
-
-    fn match_from_range(&self, text: &str, start: usize, end: usize) -> TextMatch {
-        let line_idx = self
-            .starts
-            .partition_point(|line_start| *line_start <= start)
-            .saturating_sub(1);
-        let line_start = self.starts[line_idx];
-        let line_end = self.line_end(text, line_idx);
-        let column = text[line_start..start].encode_utf16().count() + 1;
+    fn match_from_range(&mut self, text: &str, start: usize, end: usize) -> TextMatch {
+        let (line_idx, line_start, line_end) = self.locate(text, start);
+        let column = utf16_len(&text[line_start..start]) + 1;
         TextMatch {
             range: MatchRange { start, end },
             line: line_idx + 1,
@@ -615,4 +766,31 @@ mod tests {
             replacement_for_match("name=otterdive", r"name=(\w+)", "app=$1", &options).unwrap();
         assert_eq!(replacement, "app=otterdive");
     }
+}
+
+/// Count logical CR, LF and CRLF terminators. Dense CRLF logs otherwise pay
+/// for an iterator round trip for every individual byte of every terminator.
+pub fn count_line_breaks(bytes: &[u8]) -> usize {
+    // Set the high bit of each matching byte. Masking the high bits before
+    // addition prevents carries between lanes.
+    fn equal_bytes(word: u64, target: u8) -> u64 {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        let different = word ^ u64::from_le_bytes([target; 8]);
+        !(((different & LOW) + LOW) | different | LOW)
+    }
+    let mut count = 0;
+    let mut preceding_cr = 0;
+    let mut words = bytes.chunks_exact(8);
+    for chunk in &mut words {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        let cr = equal_bytes(word, b'\r');
+        let lf = equal_bytes(word, b'\n');
+        count += (cr | (lf & !((cr << 8) | preceding_cr))).count_ones() as usize;
+        preceding_cr = cr >> 56;
+    }
+    for &byte in words.remainder() {
+        count += usize::from(byte == b'\r' || (byte == b'\n' && preceding_cr == 0));
+        preceding_cr = u64::from(byte == b'\r');
+    }
+    count
 }

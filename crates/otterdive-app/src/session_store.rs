@@ -1,8 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const DATABASE_VERSION: i64 = 1;
@@ -11,20 +11,33 @@ const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
 pub struct SessionStore {
     path: PathBuf,
+    connection: OnceLock<Mutex<Connection>>,
+    initializing: Mutex<()>,
 }
 
 impl SessionStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            connection: OnceLock::new(),
+            initializing: Mutex::new(()),
+        }
     }
 
     pub fn initialize(&self) -> Result<(), String> {
+        if self.connection.get().is_some() {
+            return Ok(());
+        }
+        let _init = self.initializing.lock().map_err(|e| e.to_string())?;
+        if self.connection.get().is_some() {
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建应用数据目录失败：{}：{error}", parent.display()))?;
         }
 
-        let mut connection = self.connect()?;
+        let mut connection = self.open()?;
         let version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .map_err(database_error)?;
@@ -48,6 +61,7 @@ impl SessionStore {
             other => return Err(format!("不支持的会话数据库版本：{other}")),
         }
 
+        let _ = self.connection.set(Mutex::new(connection));
         Ok(())
     }
 
@@ -71,9 +85,9 @@ impl SessionStore {
                 MAX_SESSION_BYTES
             ));
         }
-        let value = serde_json::from_str::<Value>(payload)
+        validate_session_json(payload)
             .map_err(|error| format!("会话数据不是有效 JSON：{error}"))?;
-        if !value.is_object() {
+        if !payload.trim_start().starts_with('{') {
             return Err("会话数据必须是 JSON 对象".to_owned());
         }
 
@@ -97,7 +111,16 @@ impl SessionStore {
         &self.path
     }
 
-    fn connect(&self) -> Result<Connection, String> {
+    fn connect(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.initialize()?;
+        self.connection
+            .get()
+            .unwrap()
+            .lock()
+            .map_err(|e| e.to_string())
+    }
+
+    fn open(&self) -> Result<Connection, String> {
         let connection = Connection::open(&self.path).map_err(database_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -111,6 +134,51 @@ impl SessionStore {
             .map_err(database_error)?;
         Ok(connection)
     }
+}
+
+// Keep serde_json's normal string, number and recursion checks while discarding
+// each value as soon as it has been parsed.
+fn validate_session_json(payload: &str) -> Result<(), serde_json::Error> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    struct Discard;
+    impl<'de> Deserialize<'de> for Discard {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Discard)
+        }
+    }
+    impl<'de> Visitor<'de> for Discard {
+        type Value = Self;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_unit<E>(self) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+            while seq.next_element::<Discard>()?.is_some() {}
+            Ok(self)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+            while map.next_entry::<Discard, Discard>()?.is_some() {}
+            Ok(self)
+        }
+    }
+    serde_json::from_str::<Discard>(payload).map(|_| ())
 }
 
 fn database_error(error: rusqlite::Error) -> String {
@@ -138,6 +206,20 @@ mod tests {
             let path = PathBuf::from(format!("{}{suffix}", store.path().display()));
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn concurrent_initialization_opens_one_usable_database() {
+        let store = test_store("parallel-init");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| store.save(r#"{"key":42}"#).unwrap());
+            }
+        });
+        assert_eq!(store.load().unwrap().as_deref(), Some(r#"{"key":42}"#));
+        let path = store.path().to_owned();
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
