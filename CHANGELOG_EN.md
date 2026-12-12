@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — 2026-12-12
+
+- **macOS 27 (Calibrated Liquid Glass) UI upgrade**: Elevate grouped toolbar actions into floating glass pill clusters with concentric radii, refine the current-file find dock into a floating glass bar, restore calibrated dark-mode smoked glass with top specular hairlines across settings, add window-inactive optical softening, and wire conservative native Tauri window effects.
+- **Windows 11 (Fluent 2) UI upgrade**: Introduce explicit `.platform-windows` styling with Mica-inspired persistent chrome vs. Acrylic transient flyouts, 46px Fluent caption buttons (`#C42B1C` close hover and maximize/restore icon sync), Control Elevation Borders, WinUI 3 3px vertical accent indicators, 2px active-tab accent hairlines, Fluent 2 circular switches, and refined rounded scrollbars.
+- **Semantic micro-motion & tactile polish**: Add the `uiMotion` helper module with monochrome streaming scan-bar loaders and drawn completion checkmarks for busy status and Analyse runs, tabular directional odometer search counts with zero-match input nudge and Escape dismissal, shared damped-spring sliding pills for Markdown mode and settings navigation, `@starting-style` overlay entrances, smooth boot-splash cursor fade-out, dirty-tab dot-to-close crossfade with FLIP reorder/close animations, save ring pulses, View Transitions theme switching, and jump-target line/heading flash highlights—all respecting `prefers-reduced-motion`.
+- **Canonical design system**: Establish root `DESIGN.md` (with `.impeccable/design.json`) capturing OtterDive's light-first opaque-canvas architecture and dual-platform macOS 27 / Windows 11 rules.
+
 ## 0.10.0 — 2026-12-09
 
 - Significantly accelerate large-file on-demand paging and seeking with single-handle parallel SIMD block scanning, a 16-entry LRU header cache, coarsened checkpoints, and zero-copy UTF-8 page decoding (over 20x faster cold tail seeks on 128 MiB files).
