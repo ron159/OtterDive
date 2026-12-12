@@ -1,4 +1,5 @@
 import { utf16ColumnAtByte } from "./utf8Offsets";
+import { semanticCheckmarkSvg, semanticScanBarsSvg, triggerTransientClass } from "./uiMotion";
 import { selectedResultLineIndices, type PinnedResultInput } from "./pinnedSearchResult";
 import { invoke } from "@tauri-apps/api/core";
 import * as monaco from "monaco-editor/editor";
@@ -188,6 +189,7 @@ export function createAnalysePanel(
   let boundResultPath: string | null = null;
   let activeRunId: number | null = null;
   let autoRunTimer = 0;
+  let runDoneTimer = 0;
   let resultFindMatches: monaco.Range[] = [];
   let activeResultFindIndex = -1;
   let resultFindSignature = "";
@@ -761,6 +763,7 @@ export function createAnalysePanel(
     const runId = ++nextRunId;
     activeRunId = runId;
     const requestedPatternRevision = patternRevision;
+    let completed = false;
     setRunning(true);
     setStatus(searchAllOpenFiles
       ? `正在分析 ${documentSnapshots.length} 个打开文件…`
@@ -872,18 +875,19 @@ export function createAnalysePanel(
       host.setResultVisible(true);
       renderResult();
       window.requestAnimationFrame(() => resultEditor.layout());
-      await writeBoundResult();
+      if (!await writeBoundResult() || !isRunCurrent(runId, requestedPatternRevision, documentSnapshots, searchAllOpenFiles)) return;
       setStatus(
         `${completedDocuments} 个文件，${combined.totalLines} 行，捞出 ${combined.totalMatches} 个匹配${combined.patternErrors.length ? `，${combined.patternErrors.length} 个 Pattern 错误` : ""}${failedDocuments.length ? `，跳过 ${failedDocuments.length} 个文件` : ""}`,
         combined.patternErrors.length > 0 || failedDocuments.length > 0,
       );
+      completed = combined.lines.length > 0 && !combined.patternErrors.length && !failedDocuments.length;
     } catch (error) {
       if (runId !== nextRunId) return;
       setStatus(`Analyse 失败：${String(error)}`, true);
       host.log(`Analyse 失败：${String(error)}`);
     } finally {
       if (activeRunId === runId) activeRunId = null;
-      if (runId === nextRunId) setRunning(false);
+      if (runId === nextRunId) setRunning(false, completed);
     }
   }
 
@@ -1236,7 +1240,7 @@ export function createAnalysePanel(
       boundResultPath = path;
       persistSettings();
       renderBoundResult();
-      await writeBoundResult();
+      if (!await writeBoundResult()) return;
       setStatus(`Result 已绑定：${fileName(path)}`);
     } catch (error) {
       setStatus(`绑定 Result 失败：${String(error)}`, true);
@@ -1252,13 +1256,15 @@ export function createAnalysePanel(
   }
 
   async function writeBoundResult() {
-    if (!boundResultPath || !latestResult) return;
+    if (!boundResultPath || !latestResult) return true;
     try {
       await saveTextFile(boundResultPath, resultModel.getValue());
+      return true;
     } catch (error) {
       const message = `更新绑定 Result 失败：${String(error)}`;
       setStatus(message, true);
       host.log(message);
+      return false;
     }
   }
 
@@ -1370,6 +1376,7 @@ export function createAnalysePanel(
   }
 
   function clearResult(updateBookmarks = false) {
+    if (runDoneTimer) setRunning(false);
     if (updateBookmarks) clearResultBookmarks();
     latestResult = null;
     clearResultModel();
@@ -1403,10 +1410,20 @@ export function createAnalysePanel(
     element("matching-patterns").textContent = "当前行无匹配 Pattern";
   }
 
-  function setRunning(running: boolean) {
-    element<HTMLButtonElement>("run").disabled = running;
-    element("run").classList.toggle("running", running);
-    element("run").innerHTML = runButtonContent(running);
+  function setRunning(running: boolean, completed = false) {
+    window.clearTimeout(runDoneTimer);
+    runDoneTimer = 0;
+    const button = element<HTMLButtonElement>("run");
+    button.disabled = running;
+    button.classList.toggle("running", running);
+    button.classList.remove("is-done");
+    if (completed) {
+      button.innerHTML = `${semanticCheckmarkSvg("analyse-run-icon")}<span>运行</span>`;
+      triggerTransientClass(button, "is-done", 650);
+      runDoneTimer = window.setTimeout(() => setRunning(false), 650);
+    } else {
+      button.innerHTML = runButtonContent(running);
+    }
     element<HTMLButtonElement>("cancel").disabled = !running;
   }
 
@@ -1537,7 +1554,7 @@ function validColor(value: string) {
 
 function runButtonContent(running: boolean) {
   const icon = running
-    ? '<svg class="analyse-run-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>'
+    ? semanticScanBarsSvg("analyse-run-icon")
     : '<svg class="analyse-run-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7V5Z" /></svg>';
   return `${icon}<span>${running ? "分析中…" : "运行"}</span>`;
 }

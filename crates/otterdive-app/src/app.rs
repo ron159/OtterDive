@@ -631,6 +631,24 @@ fn persisted_window_state_flags() -> tauri_plugin_window_state::StateFlags {
         | tauri_plugin_window_state::StateFlags::MAXIMIZED
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn apply_native_window_effects(window: &tauri::WebviewWindow) {
+    use tauri::window::{Effect, EffectsBuilder};
+
+    #[cfg(target_os = "windows")]
+    let effects = EffectsBuilder::new().effect(Effect::Mica);
+    #[cfg(target_os = "macos")]
+    let effects = EffectsBuilder::new()
+        .effect(Effect::UnderWindowBackground)
+        .state(tauri::window::EffectState::FollowsWindowActiveState);
+
+    // Tauri ignores unsupported materials, and an opaque webview can hide the effect.
+    let _ = window.set_effects(effects.build());
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn apply_native_window_effects(_window: &tauri::WebviewWindow) {}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(OpenRequestQueue::default())
@@ -704,6 +722,7 @@ pub fn run() {
                 if let Err(error) = window.restore_state(persisted_window_state_flags()) {
                     eprintln!("恢复窗口状态失败：{error}");
                 }
+                apply_native_window_effects(&window);
             }
             let database_path = app
                 .path()

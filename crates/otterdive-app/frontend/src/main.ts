@@ -1,4 +1,9 @@
 import { bindMarkdownSectionView } from "./markdownSectionView";
+import {
+  applyPlatformClasses, bootCursorGlyphSvg, captureTabRects, observeSlidingIndicator, playTabFlip,
+  prefersReducedMotion, resolveUiPlatform, runThemeViewTransition, semanticCheckmarkSvg,
+  semanticScanBarsSvg, syncSlidingIndicator, triggerNoMatchNudge, triggerTransientClass, updateOdometerText,
+} from "./uiMotion";
 import { createTextBuffer } from "monaco-editor/editor/common/model/textModel";
 import { SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch";
 import { mountVirtualRows } from "./virtualRows";
@@ -543,6 +548,7 @@ type FindView = "find" | "replace" | "workspace-find" | "workspace-replace";
 type RightTool = "search" | "analyse";
 type BottomResultTool = "search" | "analyse" | "references";
 type SearchScope = "current" | "open" | "workspace";
+type FindDirection = "up" | "down" | "none";
 type WorkspaceSearchStatus = "idle" | "searching" | "previewing" | "applying" | "error";
 type WorkspaceSearchAction = "search" | "preview" | "apply";
 type RenderWhitespaceMode = "none" | "selection" | "all";
@@ -1016,6 +1022,8 @@ let searchDecorations: {
   clear: () => void;
 } | null = null;
 let activeSearchDecoration: monaco.editor.IEditorDecorationsCollection | null = null;
+let jumpDecoration: monaco.editor.IEditorDecorationsCollection;
+let jumpFlashTimer = 0;
 let windowCloseConfirmed = false;
 let windowCloseInProgress = false;
 const closingDiscardedVersions = new globalThis.Map<number, string>();
@@ -1058,6 +1066,8 @@ const pendingCodeFormats = new globalThis.Map<number, {
 let treeMenuTarget: TreeContextTarget | null = null;
 let busyDepth = 0;
 let editorBusyDepth = 0;
+let busyDoneTimer = 0;
+let renderedBusyContent = "";
 let openRequestTask: Promise<void> = Promise.resolve();
 let fileDropTask: Promise<void> = Promise.resolve();
 let openRequestsReady = false;
@@ -1174,10 +1184,15 @@ type TextInputOptions = {
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const isTauriRuntime = "__TAURI_INTERNALS__" in window;
+const uiPlatform = resolveUiPlatform({
+  isTauriRuntime,
+  userAgent: window.navigator.userAgent,
+  search: window.location.search,
+});
+// Windows shell integration must always check the host, independently of preview styling.
 const isWindowsRuntime = isTauriRuntime && /Windows/i.test(window.navigator.userAgent);
-const isMacOSRuntime =
-  isTauriRuntime && /Macintosh|Mac OS X/i.test(window.navigator.userAgent);
-document.documentElement.classList.toggle("platform-macos", isMacOSRuntime);
+const isMacOSRuntime = isTauriRuntime && uiPlatform === "macos";
+applyPlatformClasses(document.documentElement, uiPlatform);
 const updateWindowActivationState = () => {
   const inactive = !document.hasFocus() || document.visibilityState !== "visible";
   document.documentElement.classList.toggle("window-inactive", inactive);
@@ -1427,6 +1442,8 @@ let workspaceSearchCancelRequested = false;
 let checkingExternalFiles = false;
 
 function bootstrap() {
+  const bootLabel = document.querySelector("#bootSplash .boot-card > div");
+  if (bootLabel && !bootLabel.querySelector(".boot-cursor-svg")) bootLabel.insertAdjacentHTML("beforeend", bootCursorGlyphSvg());
   window.setInterval(() => void checkExternalFiles(), 2000);
   window.addEventListener("focus", () => void checkExternalFiles());
   bindOpenRequestListener();
@@ -1542,6 +1559,7 @@ function bootstrap() {
 
   bindResultAnalysis();
   activeSearchDecoration = editor.createDecorationsCollection();
+  jumpDecoration = editor.createDecorationsCollection();
   bookmarkDecorations = editor.createDecorationsCollection();
   analyseBookmarkDecorations = editor.createDecorationsCollection();
   analysePanel = createAnalysePanel($("analyseToolPane"), $("analyseResultHost"), {
@@ -1667,6 +1685,7 @@ function bootstrap() {
   bindKeybindings();
 
   bindActions();
+  bindSlidingIndicators();
   bindWorkbenchActions();
   bindNativeMenuListener();
   bindTabScroller();
@@ -1703,8 +1722,15 @@ function markAppReady() {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         requestEditorLayout();
-        document.body.classList.remove("booting");
-        $("bootSplash")?.remove();
+        const finishBoot = () => {
+          document.body.classList.remove("booting", "boot-exiting");
+          $("bootSplash")?.remove();
+        };
+        if (document.body.classList.contains("booting") && !prefersReducedMotion()) {
+          document.body.classList.add("boot-exiting");
+          window.setTimeout(finishBoot, 180);
+        } else finishBoot();
+        requestAnimationFrame(syncMarkdownModeIndicator);
         resolve();
       });
     });
@@ -2389,6 +2415,8 @@ function bindActions() {
   $("pinnedResultsList").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-unpin-id]");
     if (button) unpinSearchResult(button.dataset.unpinId);
+    const source = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-pin-source]");
+    if (source?.dataset.pinSource) void openPinnedResult(source.dataset.pinSource);
   });
   $("pinSelectedSearchResultsButton").addEventListener("mousedown", event => event.preventDefault());
   $("pinSelectedSearchResultsButton").addEventListener("click", pinSelectedSearchResults);
@@ -2408,6 +2436,13 @@ function bindActions() {
   $("findWorkspaceButton").addEventListener("click", () => void searchWorkspace());
   $("previewWorkspaceReplaceButton").addEventListener("click", () => void previewWorkspaceReplace());
   $("closeCurrentFindButton").addEventListener("click", closeFind);
+  $("currentFindDock").addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isInputMethodComposing(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!$("currentFindHistoryMenu").classList.contains("hidden")) closeCurrentFindHistory();
+    else closeFind();
+  });
   $("currentFindHistoryButton").addEventListener("click", () => {
     toggleCurrentFindHistory();
     ($("currentFindInput") as HTMLInputElement).focus();
@@ -2535,9 +2570,9 @@ function bindActions() {
   document.querySelectorAll<HTMLButtonElement>("[data-settings-section]").forEach((button) => {
     button.addEventListener("click", () => selectSettingsSection(button.dataset.settingsSection as SettingsSection));
   });
-  $("settingsThemeSystem").addEventListener("click", () => setThemePreference("system"));
-  $("settingsThemeLight").addEventListener("click", () => setThemePreference("light"));
-  $("settingsThemeDark").addEventListener("click", () => setThemePreference("dark"));
+  $("settingsThemeSystem").addEventListener("click", () => setThemePreference("system", $("settingsThemeSystem")));
+  $("settingsThemeLight").addEventListener("click", () => setThemePreference("light", $("settingsThemeLight")));
+  $("settingsThemeDark").addEventListener("click", () => setThemePreference("dark", $("settingsThemeDark")));
   $("settingsThemePresets").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-theme-preset]");
     if (button?.dataset.themePreset) setThemePreset(button.dataset.themePreset);
@@ -2657,7 +2692,7 @@ function bindActions() {
     scheduleSessionSave();
   });
   $("refreshDirectoryButton").addEventListener("click", () => void refreshWorkspace());
-  $("themeButton").addEventListener("click", toggleTheme);
+  $("themeButton").addEventListener("click", () => toggleTheme($("themeButton")));
   document.querySelectorAll<HTMLButtonElement>("[data-markdown-mode]").forEach((button) => {
     button.addEventListener("click", () => setMarkdownEditMode(button.dataset.markdownMode as MarkdownEditMode));
   });
@@ -3175,6 +3210,33 @@ function bindCustomFontInput(id: string, target: "shell" | "editor") {
   });
 }
 
+const markdownModeControl = $("markdownModeControl");
+const activeMarkdownMode = () => markdownModeControl.querySelector<HTMLElement>(".markdown-mode-button.active");
+const settingsIndicators = [...$("settingsPage").querySelectorAll<HTMLElement>(".settings-nav, .seg-control")].map(control => ({
+  control,
+  active: () => control.querySelector<HTMLElement>(control.matches(".settings-nav") ? ".settings-nav-item.active" : "button.active"),
+}));
+
+function bindSlidingIndicators() {
+  for (const { control, active } of [{ control: markdownModeControl, active: activeMarkdownMode }, ...settingsIndicators]) {
+    observeSlidingIndicator(control, active);
+    // At boot, inherited visibility may finish transitioning after the last resize.
+    control.addEventListener("transitionend", (event) => {
+      if (event.propertyName === "visibility" && (event.target === control || event.target === active())) {
+        requestAnimationFrame(() => syncSlidingIndicator(control, active()));
+      }
+    });
+  }
+}
+
+function syncMarkdownModeIndicator() {
+  syncSlidingIndicator(markdownModeControl, activeMarkdownMode());
+}
+
+function syncSettingsIndicators() {
+  for (const { control, active } of settingsIndicators) syncSlidingIndicator(control, active());
+}
+
 function openSettingsPage() {
   closeMenus();
   $("commandPalette").classList.add("hidden");
@@ -3494,10 +3556,15 @@ function bindOpenRequestListener() {
   }).catch((error) => log(`监听系统打开请求失败：${String(error)}`));
 }
 
-function setThemePreference(preference: ThemePreference) {
-  state.themePreference = preference;
-  persistThemePreference();
-  applyResolvedTheme(resolveThemeDark(preference));
+function setThemePreference(preference: ThemePreference, button?: HTMLElement) {
+  const rect = button?.getBoundingClientRect();
+  const origin = rect && { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  runThemeViewTransition(() => {
+    state.themePreference = preference;
+    persistThemePreference();
+    applyResolvedTheme(resolveThemeDark(preference));
+    triggerTransientClass($("themeButton"), "theme-morphing", 260);
+  }, origin);
 }
 
 function applyResolvedTheme(darkMode: boolean) {
@@ -3718,7 +3785,24 @@ function bindWindowControls() {
     });
   }
   $("windowMinimize").addEventListener("click", () => void appWindow?.minimize());
-  $("windowMaximize").addEventListener("click", () => void appWindow?.toggleMaximize());
+  const syncMaximize = async () => {
+    if (!isWindowsRuntime || !appWindow) return;
+    const maximized = await appWindow.isMaximized();
+    const icon = maximized ? "Copy" : "Maximize2";
+    const slot = $("windowMaximize").querySelector<HTMLElement>(".icon-slot");
+    if (slot?.dataset.icon === icon) return;
+    setButtonLabel("windowMaximize", maximized ? "还原" : "最大化");
+    setIconSlot(slot, icon);
+  };
+  $("windowMaximize").addEventListener("click", () => void appWindow?.toggleMaximize().then(syncMaximize));
+  if (isWindowsRuntime && appWindow) {
+    let resizeTimer = 0;
+    void syncMaximize();
+    window.addEventListener("resize", () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(syncMaximize, 80);
+    });
+  }
   $("windowClose").addEventListener("click", () => void requestWindowClose());
 }
 
@@ -4241,29 +4325,33 @@ function resolveTextInputDialog(value?: string | null) {
 async function withBusy<T>(
   message: string,
   task: () => Promise<T>,
-  options: { lockEditor?: boolean } = {},
+  options: { lockEditor?: boolean; succeeded?: (result: T) => boolean } = {},
 ): Promise<T> {
   const lockEditor = options.lockEditor !== false;
+  let completed = false;
   busyDepth += 1;
   if (lockEditor) editorBusyDepth += 1;
   setBusy(message);
   try {
-    return await task();
+    const result = await task();
+    completed = options.succeeded ? options.succeeded(result) : result !== false;
+    return result;
   } finally {
     busyDepth -= 1;
     if (lockEditor) editorBusyDepth -= 1;
     if (busyDepth <= 0) {
       busyDepth = 0;
       editorBusyDepth = 0;
-      setBusy("");
+      setBusy("", completed);
     } else {
       setBusy(state.busyMessage);
     }
   }
 }
 
-function setBusy(message: string) {
+function setBusy(message: string, completed = false) {
   state.busyMessage = message;
+  renderBusyStatus(completed);
   $("app").classList.toggle("is-busy", Boolean(message));
   if (editor) {
     editor.updateOptions({ readOnly: editorBusyDepth > 0 || activeDocument().readOnly || isReadingDocument() });
@@ -4388,7 +4476,7 @@ function bindPagedDocumentControls() {
   return syncWheel;
 }
 
-async function searchPagedDocuments(scope: "current" | "open", showPanel: boolean, recordHistory: boolean, navigate: boolean) {
+async function searchPagedDocuments(scope: "current" | "open", showPanel: boolean, recordHistory: boolean, navigate: boolean, direction: FindDirection = "none") {
   const documents = scope === "open" ? [...state.documents] : [activeDocument()];
   const query = $<HTMLInputElement>("findInput").value;
   if (!query) return;
@@ -4417,12 +4505,15 @@ async function searchPagedDocuments(scope: "current" | "open", showPanel: boolea
     if (event.done) {
       done = true; window.clearTimeout(timer); workspaceSearchRunId = null;
       report.cancelled = event.cancelled; report.truncated = event.truncated; report.error = event.error;
-      finishWorkspaceSearch(requestId);
+      const completed = !event.cancelled && !event.error && !event.truncated && !workspaceSearchCancelRequested;
+      finishWorkspaceSearch(requestId, completed);
       if (showPanel) state.searchResultHistory = addSearchResultHistory(state.searchResultHistory, query, scope, report);
-      renderSearchSidebarResults(); renderCurrentFindCount();
+      renderSearchSidebarResults();
+      const step = completed && query === $<HTMLInputElement>("findInput").value ? direction : "none";
+      if (navigate && report.total && !event.cancelled && !event.error) void openSearchResult(initialSearchResultIndex(report.total), true, step);
+      else renderCurrentFindCount(step);
       if (event.error) setCurrentFindError(event.error);
       if (event.truncated) log("全文搜索结果超过 100000 条，已明确停止；请缩小查找条件");
-      if (navigate && report.total && !event.cancelled && !event.error) void openSearchResult(initialSearchResultIndex(report.total));
     } else if (timer === undefined) timer = window.setTimeout(() => { timer = undefined; if (requestId === state.workspaceSearchRequestId) { renderSearchSidebarResults(); renderCurrentFindCount(); } },100);
   };
   renderSearchSidebarResults();
@@ -4562,6 +4653,17 @@ function nextUntitledTitle(extension = "txt") {
   return `Untitled-${index}.${extension}`;
 }
 
+function flashJumpLine(lineNumber: number) {
+  window.clearTimeout(jumpFlashTimer);
+  jumpDecoration.clear();
+  if (prefersReducedMotion() || lineNumber > (editor.getModel()?.getLineCount() ?? 0)) return;
+  jumpDecoration.set([{
+    range: new monaco.Range(lineNumber, 1, lineNumber, 1),
+    options: { isWholeLine: true, className: "jump-target-flash-line" },
+  }]);
+  jumpFlashTimer = window.setTimeout(() => jumpDecoration.clear(), 460);
+}
+
 async function navigateSourceLine(doc: OpenDocument, line: number, column: number) {
   if (!Number.isSafeInteger(line) || line < 1 || state.activeId !== doc.id) return;
   if (doc.paged) {
@@ -4569,10 +4671,15 @@ async function navigateSourceLine(doc: OpenDocument, line: number, column: numbe
     const page = await pagedController(doc).load({ line, column });
     if (!page || !state.documents.includes(doc) || state.activeId !== doc.id) return;
     const position = pageLocalPosition(page, line, column);
-    editor.setPosition(position); editor.revealPositionInCenter(position); editor.focus(); return;
+    editor.setPosition(position);
+    editor.revealPositionInCenter(position);
+    flashJumpLine(position.lineNumber);
+    editor.focus();
+    return;
   }
   editor.revealPositionInCenter({ lineNumber: line, column });
   editor.setPosition({ lineNumber: line, column });
+  flashJumpLine(line);
   editor.focus();
 }
 
@@ -4834,7 +4941,7 @@ async function openPaths(paths: string[], options: OpenPathsOptions): Promise<Op
     ? await withBusy(
       `正在打开 ${requestedPaths.length} 个文件`,
       () => loadPathDtos(pathsToLoad, options.concurrency),
-      { lockEditor: false },
+      { lockEditor: false, succeeded: results => results.every(result => Boolean(result.value)) },
     )
     : [];
   const loadedByPath = new globalThis.Map<string, BatchResult<DocumentDto>>(
@@ -5102,7 +5209,7 @@ async function saveDocument(doc: OpenDocument, forceSaveAs: boolean, automatic =
     } else discardRecovery(doc, oldRecoveryKey);
     cancelDocumentSizeUpdate(doc.id);
     applyDetectedDocumentLanguage(doc, saved.language);
-    renderAll();
+    renderAll({ savedDocumentId: doc.id });
     scheduleSessionSave();
     log(`保存 ${doc.title}`);
     // An edit's timer may have fired while this write was still in flight.
@@ -6311,21 +6418,21 @@ function convertEncoding(encoding: EncodingLabel) {
   log(`转为 ${encoding}，保存时写入`);
 }
 
-function findSelectedDocuments(showPanel = false, recordHistory = true, navigateToInitial = showPanel) {
+function findSelectedDocuments(showPanel = false, recordHistory = true, navigateToInitial = showPanel, direction: FindDirection = "none") {
   if (recordHistory) cancelScheduledCurrentFind();
   const scope = searchAllOpenFilesEnabled() ? "open" : "current";
   if ((scope === "open" ? state.documents : [activeDocument()]).some(doc => doc.paged)) {
-    void searchPagedDocuments(scope, showPanel, recordHistory, navigateToInitial); return;
+    void searchPagedDocuments(scope, showPanel, recordHistory, navigateToInitial, direction); return;
   }
   if (searchAllOpenFilesEnabled()) {
-    findOpenDocuments(showPanel, recordHistory, navigateToInitial);
+    findOpenDocuments(showPanel, recordHistory, navigateToInitial, direction);
     return;
   }
-  findCurrent(showPanel, recordHistory, navigateToInitial);
+  findCurrent(showPanel, recordHistory, navigateToInitial, direction);
 }
 
-function findCurrent(showPanel = false, recordHistory = true, navigateToInitial = true) {
-  if (activeDocument().paged) { void searchPagedDocuments("current", showPanel, recordHistory, navigateToInitial); return; }
+function findCurrent(showPanel = false, recordHistory = true, navigateToInitial = true, direction: FindDirection = "none") {
+  if (activeDocument().paged) { void searchPagedDocuments("current", showPanel, recordHistory, navigateToInitial, direction); return; }
   const query = ($("findInput") as HTMLInputElement).value;
   if (!query) {
     log("查找内容不能为空");
@@ -6373,7 +6480,7 @@ function findCurrent(showPanel = false, recordHistory = true, navigateToInitial 
         matches,
       },
     ],
-  }, "current", activeIndex, showPanel);
+  }, "current", activeIndex, showPanel, direction);
   if (!activeMarkdownEditor && matches.length > 0) {
     if (navigateToInitial) {
       void openSearchResult(activeIndex);
@@ -6391,8 +6498,8 @@ function findCurrent(showPanel = false, recordHistory = true, navigateToInitial 
   log(`当前文件查找 ${total} 个命中`);
 }
 
-function findOpenDocuments(showPanel = false, recordHistory = true, navigateToInitial = showPanel) {
-  if (state.documents.some(doc => doc.paged)) { void searchPagedDocuments("open", showPanel, recordHistory, navigateToInitial); return; }
+function findOpenDocuments(showPanel = false, recordHistory = true, navigateToInitial = showPanel, direction: FindDirection = "none") {
+  if (state.documents.some(doc => doc.paged)) { void searchPagedDocuments("open", showPanel, recordHistory, navigateToInitial, direction); return; }
   const query = ($("findInput") as HTMLInputElement).value;
   if (!query) {
     log("查找内容不能为空");
@@ -6422,7 +6529,7 @@ function findOpenDocuments(showPanel = false, recordHistory = true, navigateToIn
     total: hits.reduce((sum, hit) => sum + hit.matches.length, 0),
   };
   const activeIndex = navigateToInitial ? initialSearchResultIndex(report.total) : -1;
-  setSearchResults(report, "open", activeIndex, showPanel);
+  setSearchResults(report, "open", activeIndex, showPanel, direction);
   if (activeIndex >= 0) void openSearchResult(activeIndex);
   log(`打开文档查找 ${report.total} 个命中`);
 }
@@ -6432,6 +6539,7 @@ function setSearchResults(
   scope: SearchScope,
   activeIndex = report.total > 0 ? 0 : -1,
   showPanel = false,
+  direction: FindDirection = "none",
 ) {
   if (state.workspaceSearchStatus === "searching") {
     void cancelWorkspaceSearch();
@@ -6460,7 +6568,7 @@ function setSearchResults(
   }
   if (scope !== "current" || showPanel) openBottomResults("search");
   renderSearchSidebarResults();
-  renderCurrentFindCount();
+  renderCurrentFindCount(direction);
   renderSearchDecorations();
 }
 
@@ -6530,7 +6638,7 @@ async function findNextResult() {
     state.searchQuery !== query ||
     state.searchSignature !== currentSearchSignature(requestedScope)
   ) {
-    await rerunSearchForNavigation();
+    await rerunSearchForNavigation(1);
     return;
   }
   if (isMarkdownWysiwygActive() && markdownEditor && state.searchScope === "current") {
@@ -6556,7 +6664,7 @@ async function findPreviousResult() {
     state.searchQuery !== query ||
     state.searchSignature !== currentSearchSignature(requestedScope)
   ) {
-    await rerunSearchForNavigation();
+    await rerunSearchForNavigation(-1);
     return;
   }
   if (isMarkdownWysiwygActive() && markdownEditor && state.searchScope === "current") {
@@ -6576,12 +6684,12 @@ function navigateMarkdownSearch(delta: number) {
   }
   const result = markdownEditor.find(delta > 0 ? "next" : "previous");
   state.activeResultIndex = result.index;
-  renderCurrentFindCount();
+  renderCurrentFindCount(delta > 0 ? "up" : "down");
   renderSearchSidebarResults();
 }
 
-async function rerunSearchForNavigation() {
-  findSelectedDocuments(false, true, true);
+async function rerunSearchForNavigation(delta: number) {
+  findSelectedDocuments(false, true, true, delta * searchDirection() > 0 ? "up" : "down");
 }
 
 async function navigateSearchResult(delta: number) {
@@ -6592,7 +6700,7 @@ async function navigateSearchResult(delta: number) {
     log(delta > 0 ? "已经到最后一个命中" : "已经到第一个命中");
     return;
   }
-  await openSearchResult(nextIndex);
+  await openSearchResult(nextIndex, true, delta > 0 ? "up" : "down");
 }
 
 function handleEditorWheelZoom(event: WheelEvent) {
@@ -6653,8 +6761,9 @@ function searchResultSnapshot(dataset: DOMStringMap): PinnedResultInput | undefi
   for (const hit of report?.hits ?? []) {
     if (index < hit.matches.length) {
       const match = hit.matches[index];
+      const draft = state.documents.find(doc => !doc.path && doc.title === hit.path);
       return { kind: "search", text: match.lineText,
-        sources: [{ path: hit.path, fileName: hit.fileName, line: match.line, column: match.column }] };
+        sources: [{ path: draft ? null : hit.path, documentId: draft?.id, fileName: hit.fileName, line: match.line, column: match.column }] };
     }
     index -= hit.matches.length;
   }
@@ -6791,8 +6900,12 @@ function renderPinnedSearchResult() {
     header.title = `${description}\n${pin.sources.map(row => row.path || row.fileName).join("\n")}`;
     if (pin.fields) header.title += `\n${JSON.stringify(pin.fields)}`;
     else if (pin.analysis?.matchingPatternIds.length) header.title += `\nPattern ${pin.analysis.matchingPatternIds.join(", ")}`;
-    const source = document.createElement("span"); source.className = "find-result-line";
-    source.title = header.title;
+    const source = document.createElement("button");
+    source.type = "button";
+    source.className = "find-result-line";
+    source.dataset.pinSource = pin.id;
+    source.title = `跳转到来源：${header.title}`;
+    source.setAttribute("aria-label", `跳转到来源：${description}`);
     source.textContent = pin.sources.map(row => `${row.line}:${row.column}`).join("；");
     const remove = document.createElement("button"); remove.type = "button"; remove.className = "search-result-pin pinned-result-unpin";
     remove.dataset.unpinId = pin.id; remove.innerHTML = iconSvg("Pin"); remove.title = `取消固定：${description}`; remove.setAttribute("aria-label", remove.title);
@@ -6803,6 +6916,24 @@ function renderPinnedSearchResult() {
     list.append(item);
   }
   layoutPinnedSearchResult();
+}
+
+async function openPinnedResult(id: string) {
+  const source = state.pinnedResults.find(pin => pin.id === id)?.sources[0];
+  if (!source) return;
+  const doc = source.documentId !== undefined
+    ? state.documents.find(item => item.id === source.documentId)
+    : state.documents.find(item => (item.path || item.title) === source.path);
+  const path = doc?.path || doc?.title || source.path;
+  if (!path || (!doc && path === source.fileName)) {
+    log("固定结果的来源文档已关闭");
+    return;
+  }
+  const current = await openResult(path, source.line, source.column, state.results?.hits, doc);
+  if (current && isMarkdownWysiwygActive(current) && markdownEditor) {
+    const point = { line: source.line - 1, ch: source.column - 1 };
+    markdownEditor.setCursorOffset({ anchor: point, focus: point });
+  }
 }
 
 function unpinSearchResult(id?: string) {
@@ -6825,7 +6956,7 @@ function handleSearchResultKeydown(event: KeyboardEvent) {
   if (!event.repeat) row.click();
 }
 
-async function openSearchResult(index: number, revealInResults = true) {
+async function openSearchResult(index: number, revealInResults = true, direction: FindDirection = "none") {
   const items = flattenSearchResults();
   if (items.length === 0) return;
   const normalized = ($("wrapSearchInput") as HTMLInputElement).checked
@@ -6839,7 +6970,7 @@ async function openSearchResult(index: number, revealInResults = true) {
     .forEach(row => row.classList.remove("result-active"));
   body.querySelectorAll<HTMLElement>(`[data-current-search-results="true"] [data-result-index="${normalized}"]`)
     .forEach(row => row.classList.add("result-active"));
-  renderCurrentFindCount();
+  renderCurrentFindCount(direction);
   if (state.searchScope === "current" && isMarkdownWysiwygActive() && markdownEditor) {
     markdownEditor.search(editorSearchQuery(state.searchQuery), {
       ...markdownSearchOptions(),
@@ -7297,7 +7428,7 @@ async function searchWorkspace() {
       report.cancelled = event.cancelled;
       report.truncated = event.truncated;
       report.error = event.error;
-      finishWorkspaceSearch(requestId);
+      finishWorkspaceSearch(requestId, !event.cancelled && !event.error && !event.truncated && !workspaceSearchCancelRequested);
       // Keep the submitted query even if the user edited the search field during scanning.
       state.searchResultHistory = addSearchResultHistory(state.searchResultHistory, query, "workspace", report);
       renderSearchSidebarResults();
@@ -7354,7 +7485,7 @@ async function previewWorkspaceReplace() {
     const preview = await invoke<ReplacePreviewDto>("preview_workspace_replace", {
       request: searchReplaceRequest(root, query, replacement),
     });
-    if (!finishWorkspaceSearch(requestId)) return;
+    if (!finishWorkspaceSearch(requestId, preview.skipped.length === 0)) return;
     state.replacePreview = preview;
     replaceSelections.clear();
     preview.items.forEach((item) => replaceSelections.set(item.fileId, new Set(item.matches.map((match) => match.matchId))));
@@ -7400,7 +7531,7 @@ async function applyWorkspaceReplace() {
       }
     }
     const applied = await invoke<ReplaceApplyResult>("apply_workspace_replace", { request: { previewId: preview.previewId, selections } });
-    if (!finishWorkspaceSearch(requestId)) return;
+    if (!finishWorkspaceSearch(requestId, applied.failures.length === 0)) return;
     const failures = new globalThis.Map(applied.failures.map(failure => [failure.path, failure.error]));
     const written = selectedFiles.filter(item => !failures.has(item.path));
     for (const item of preview.items) {
@@ -7445,10 +7576,11 @@ function beginWorkspaceSearch(action: WorkspaceSearchAction, status: WorkspaceSe
   return state.workspaceSearchRequestId;
 }
 
-function finishWorkspaceSearch(requestId: number) {
+function finishWorkspaceSearch(requestId: number, completed: boolean) {
   if (requestId !== state.workspaceSearchRequestId) return false;
   state.workspaceSearchStatus = "idle";
   state.workspaceSearchError = "";
+  renderBusyStatus(completed);
   return true;
 }
 
@@ -7457,6 +7589,7 @@ function failWorkspaceSearch(requestId: number, error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   state.workspaceSearchStatus = "error";
   state.workspaceSearchError = message;
+  renderBusyStatus(false);
   renderSearchSidebarResults();
   log(`文件搜索失败：${message}`);
 }
@@ -7925,7 +8058,7 @@ function markdownSearchOptions(): MarkdownSearchOptions {
   };
 }
 
-function renderAll() {
+function renderAll({ savedDocumentId }: { savedDocumentId?: number } = {}) {
   renderPagedDocumentControls();
   renderMenus();
   renderWorkspace();
@@ -7937,6 +8070,11 @@ function renderAll() {
   renderBookmarkDecorations();
   renderAnalyseBookmarkDecorations();
   requestEditorLayout();
+  if (savedDocumentId !== undefined) {
+    const savedTab = $("tabs").querySelector<HTMLElement>(`.tab[data-document-id="${savedDocumentId}"]`);
+    triggerTransientClass(savedTab, "save-pulse", 260);
+    triggerTransientClass($("saveButton"), "save-pulse", 260);
+  }
 }
 
 function bindMarkdownPreviewResize() {
@@ -8040,11 +8178,16 @@ function renderTabs() {
 
   const tabs = $("tabs");
   const previousScrollLeft = tabs.scrollLeft;
+  const moved = tabs.childElementCount > state.documents.length ||
+    (tabs.childElementCount === state.documents.length &&
+      state.documents.some((doc, index) => (tabs.children[index] as HTMLElement).dataset.documentId !== String(doc.id)));
+  const before = moved && !prefersReducedMotion() ? captureTabRects(tabs) : null;
   tabs.innerHTML = "";
   for (const item of state.documents) {
     const active = item.id === state.activeId;
     const tab = document.createElement("div");
     tab.className = `tab ${active ? "active" : ""}`;
+    tab.classList.toggle("is-dirty", item.dirty);
     tab.dataset.documentId = String(item.id);
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(active));
@@ -8131,6 +8274,7 @@ function renderTabs() {
     tabs.appendChild(tab);
   }
   tabs.scrollLeft = previousScrollLeft;
+  if (before) playTabFlip(tabs, before);
   revealActiveTab();
 }
 
@@ -8184,7 +8328,8 @@ function renderChrome() {
   $("encodingNotice").textContent = `${doc.encodingStatus} ${doc.encoding}`;
   setButtonLabel("lineEndingButton", doc.lineEnding || "LF", `行尾 ${doc.lineEnding || "LF"}`);
   const markdownDocument = !isSideEditorActive() && isMarkdownLikeDocument(doc);
-  $("markdownModeControl").classList.toggle("hidden", !markdownDocument);
+  const previousMode = activeMarkdownMode();
+  markdownModeControl.classList.toggle("hidden", !markdownDocument);
   $<HTMLButtonElement>("markdownBackButton").disabled = markdownNavigating || !markdownNavigation.canBack;
   $<HTMLButtonElement>("markdownForwardButton").disabled = markdownNavigating || !markdownNavigation.canForward;
   document.querySelectorAll<HTMLButtonElement>("[data-markdown-mode]").forEach((button) => {
@@ -8192,6 +8337,7 @@ function renderChrome() {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   });
+  if (previousMode !== activeMarkdownMode()) requestAnimationFrame(syncMarkdownModeIndicator);
   $<HTMLButtonElement>("saveButton").disabled = doc.readOnly || (Boolean(doc.path) && !doc.dirty);
   $<HTMLButtonElement>("saveAsButton").disabled = doc.readOnly;
   $<HTMLButtonElement>("saveAllButton").disabled = !state.documents.some((item) => item.dirty && !item.readOnly);
@@ -8229,12 +8375,40 @@ function renderChrome() {
   renderShortcutHints();
 }
 
+function workspaceSearchMessage() {
+  switch (state.workspaceSearchStatus) {
+    case "searching": return "正在搜索文件";
+    case "previewing": return "正在生成替换预览";
+    case "applying": return "正在写入替换";
+    default: return "";
+  }
+}
+
+function renderBusyStatus(completed?: boolean) {
+  const message = state.busyMessage || workspaceSearchMessage();
+  if (message || state.keybindingHint || completed !== undefined) {
+    window.clearTimeout(busyDoneTimer);
+    busyDoneTimer = 0;
+  }
+  if (completed && !message && !state.keybindingHint) {
+    busyDoneTimer = window.setTimeout(() => {
+      busyDoneTimer = 0;
+      renderBusyStatus();
+    }, 600);
+  }
+  // Cursor updates must not restart an animation or repeat the live announcement.
+  const content = message
+    ? `<span class="busy-pill">${semanticScanBarsSvg()}${escapeHtml(message)}</span>`
+    : busyDoneTimer
+      ? `<span class="busy-pill is-done">${semanticCheckmarkSvg()}已完成</span>`
+      : state.keybindingHint ? `<span class="keybinding-hint">${escapeHtml(state.keybindingHint)}</span>` : "";
+  if (content === renderedBusyContent) return;
+  renderedBusyContent = content;
+  $("statusBusy").innerHTML = content;
+}
+
 function renderDocumentStatus(doc = commandDocument()) {
-  $("statusBusy").innerHTML = state.busyMessage
-    ? `<span class="busy-pill">${iconSvg("LoaderCircle")}${escapeHtml(state.busyMessage)}</span>`
-    : state.keybindingHint
-      ? `<span class="keybinding-hint">${escapeHtml(state.keybindingHint)}</span>`
-      : "";
+  renderBusyStatus();
   $("statusDocumentState").textContent = [doc.readOnly ? "只读" : doc.saving ? "正在保存" : doc.dirty ? "未保存" : "", doc.encodingStatus]
     .filter(Boolean)
     .join(" · ");
@@ -8556,6 +8730,7 @@ function renderSettingsMenu() {
     state.defaultAppCandidateBusy,
   );
   if (state.settingsSection === "keybindings") renderKeybindingSettings();
+  if (settingsOpen) window.requestAnimationFrame?.(syncSettingsIndicators);
 }
 
 function renderSystemIntegrationControl(
@@ -9139,11 +9314,7 @@ function renderSearchSidebarResults() {
     return;
   }
   if (busy) {
-    const label = state.workspaceSearchStatus === "applying"
-      ? "正在写入替换"
-      : state.workspaceSearchStatus === "previewing"
-        ? "正在生成替换预览"
-        : "正在搜索文件";
+    const label = workspaceSearchMessage();
     title.textContent = "替换预览";
     summary.textContent = label;
     body.innerHTML = `<div class="workspace-search-progress" role="status">${iconSvg("LoaderCircle")}<strong>${label}</strong><span>水獭正在扫描目录，请稍候…</span></div><div class="search-skeleton" aria-hidden="true">${Array.from({ length: 5 }, () => `<span></span>`).join("")}</div>`;
@@ -9277,6 +9448,7 @@ function workspaceSearchIsBusy() {
 }
 
 function renderWorkspaceSearchControls() {
+  renderBusyStatus();
   const busy = workspaceSearchIsBusy();
   const searchButton = $<HTMLButtonElement>("findWorkspaceButton");
   const previewButton = $<HTMLButtonElement>("previewWorkspaceReplaceButton");
@@ -9603,6 +9775,7 @@ function renderMarkdownOutline() {
         if (heading) {
           revealReadingSections(heading);
           preview.scrollTop += heading.getBoundingClientRect().top - preview.getBoundingClientRect().top - markdownPreviewHeadingOffset();
+          triggerTransientClass(heading, "jump-target-flash", 460);
           outlineNavigation = { index, scrollTop: preview.scrollTop };
           preview.focus({ preventScroll: true });
           scheduleOutlineActiveHeading();
@@ -9610,7 +9783,9 @@ function renderMarkdownOutline() {
         return;
       }
       if (isMarkdownWysiwygActive() && markdownEditor) {
-        outlineNavigation = markdownEditor.revealHeading(Number(button.dataset.outlineIndex ?? "0"));
+        const index = Number(button.dataset.outlineIndex ?? "0");
+        outlineNavigation = markdownEditor.revealHeading(index);
+        triggerTransientClass(markdownEditor.root.querySelectorAll<HTMLElement>(outlineHeadingSelector)[index], "jump-target-flash", 460);
         scheduleOutlineActiveHeading();
         return;
       }
@@ -9618,26 +9793,35 @@ function renderMarkdownOutline() {
       editor.setPosition({ lineNumber, column: 1 });
       editor.focus();
       editor.revealLineNearTop(lineNumber, monaco.editor.ScrollType.Immediate);
+      flashJumpLine(lineNumber);
+      if (isMarkdownPreviewEnabled()) {
+        const heading = $("markdownPreview").querySelectorAll<HTMLElement>(".markdown-body > :is(h1,h2,h3,h4,h5,h6)")[Number(button.dataset.outlineIndex)];
+        triggerTransientClass(heading, "jump-target-flash", 460);
+      }
       outlineNavigation = { index: Number(button.dataset.outlineIndex ?? "0"), scrollTop: editor.getScrollTop() };
       scheduleOutlineActiveHeading();
     });
   });
 }
 
-function revealReadingSearchResult(target: TextMatchDto, matches: TextMatchDto[]) {
+function revealReadingSearchResult(target: Pick<TextMatchDto, "line" | "column" | "matchedText">, matches: TextMatchDto[], flash = false) {
   const body = $("markdownPreview").querySelector<HTMLElement>(".markdown-body");
   if (!body) return;
   const { root, firstLine, endBefore } = readingSearchScope(body, target.line);
   const occurrence = matches.filter(match => match.line >= firstLine && match.matchedText === target.matchedText
     && (match.line < target.line || match.line === target.line && match.column < target.column)).length;
-  if (!revealReadingMatch(root, target.matchedText, occurrence, endBefore) && root !== body) {
+  if (revealReadingMatch(root, target.matchedText, occurrence, endBefore)) {
+    const selected = window.getSelection()?.anchorNode?.parentElement;
+    if (flash && selected && root.contains(selected)) triggerTransientClass(selected, "jump-target-flash", 460);
+  } else if (root !== body) {
     revealReadingSections(root);
     root.scrollIntoView({ block: "start" });
+    if (flash) triggerTransientClass(root, "jump-target-flash", 460);
   }
 }
 
-async function openResult(path: string, line: number, column: number, hits = state.results?.hits) {
-  const openDocument = state.documents.find((doc) => doc.path === path || (!doc.path && doc.title === path));
+async function openResult(path: string, line: number, column: number, hits = state.results?.hits, sourceDocument?: OpenDocument) {
+  const openDocument = sourceDocument ?? state.documents.find((doc) => doc.path === path || (!doc.path && doc.title === path));
   if (openDocument && openDocument.id !== state.activeId) {
     activateDocument(openDocument.id);
   } else if (!openDocument) {
@@ -9653,7 +9837,11 @@ async function openResult(path: string, line: number, column: number, hits = sta
     const match = matches?.find(item => item.line === line && item.column === column);
     editor.setPosition({ lineNumber: line, column });
     $("markdownPreview").focus({ preventScroll: true });
-    if (match && matches) revealReadingSearchResult(match, matches);
+    if (match && matches) revealReadingSearchResult(match, matches, true);
+    else if (current.model && line <= current.model.getLineCount()) {
+      // A retained pin can outlive the search report that produced it.
+      revealReadingSearchResult({ line, column, matchedText: current.model.getLineContent(line).trim() }, [], true);
+    }
     return current;
   }
   if (isMarkdownWysiwygActive(current)) {
@@ -10682,18 +10870,20 @@ function renderSearchScopeControls() {
   $("currentReplaceAllButton").setAttribute("aria-label", replaceAllLabel);
 }
 
-function renderCurrentFindCount() {
+function renderCurrentFindCount(direction: FindDirection = "none") {
   const selectedScope: SearchScope = searchAllOpenFilesEnabled() ? "open" : "current";
   const currentResults = state.searchScope === selectedScope ? state.results : null;
-  if (!currentResults || currentResults.total === 0) {
-    $("currentFindCount").textContent = "0 个结果";
-    return;
+  const currentFindCount = $("currentFindCount");
+  let text = "0 个结果";
+  if (currentResults?.total) {
+    const active = state.activeResultIndex >= 0 ? state.activeResultIndex + 1 : 0;
+    const count = active > 0 ? `${active}/${currentResults.total}` : `${currentResults.total} 个结果`;
+    text = selectedScope === "open" ? `${count} · ${currentResults.hits.length} 文件` : count;
+  } else if (direction !== "none" && currentResults?.total === 0 && state.searchQuery) {
+    triggerNoMatchNudge($("currentFindDock").querySelector<HTMLElement>(".current-find-query"));
   }
-  const active = state.activeResultIndex >= 0 ? state.activeResultIndex + 1 : 0;
-  const count = active > 0 ? `${active}/${currentResults.total}` : `${currentResults.total} 个结果`;
-  $("currentFindCount").textContent = selectedScope === "open"
-    ? `${count} · ${currentResults.hits.length} 文件`
-    : count;
+  if (!currentFindCount.isConnected) currentFindCount.textContent = text;
+  else updateOdometerText(currentFindCount, text, currentFindCount.textContent === text ? "none" : direction);
 }
 
 function currentSearchPatternError(query: string) {
@@ -12534,8 +12724,8 @@ function uniquePaths(paths: string[]) {
   return [...new Set(paths.filter(Boolean))];
 }
 
-function toggleTheme() {
-  setThemePreference(state.darkMode ? "light" : "dark");
+function toggleTheme(button?: HTMLElement) {
+  setThemePreference(state.darkMode ? "light" : "dark", button);
 }
 
 function setThemeButton() {
@@ -13010,6 +13200,7 @@ async function revealMarkdownAnchor(anchor: string) {
       }
     }
     preview.scrollTop += target.getBoundingClientRect().top - preview.getBoundingClientRect().top - markdownPreviewHeadingOffset();
+    triggerTransientClass(target, "jump-target-flash", 460);
     if (isReadingDocument(doc)) {
       const index = [...body.querySelectorAll("h1,h2,h3,h4,h5,h6")].indexOf(target);
       outlineNavigation = index >= 0 ? { index, scrollTop: preview.scrollTop } : null;
@@ -13025,6 +13216,7 @@ async function revealMarkdownAnchor(anchor: string) {
   if (index < 0) { log(`未找到标题：${anchor}`); return; }
   const line = documentHeadings(doc)[index]?.line ?? 1;
   editor.setPosition({ lineNumber: line, column: 1 }); editor.revealLineInCenter(line);
+  flashJumpLine(line);
   if (doc.markdownEditMode === "wysiwyg") (await ensureMarkdownEditor(doc))?.revealHeading(index);
 }
 

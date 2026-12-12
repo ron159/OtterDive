@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-12T11:25:00+08:00",
+  "title": "Design System: OtterDive",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Deep Dive Indigo",
+        "canonical": "#3238D8",
+        "tonalRamp": ["#0E1147", "#181C6E", "#23289E", "#3238D8", "#5A60E4", "#8D92F0", "#C5C8F8", "#EEF0FE"]
+      },
+      "primary-dark": {
+        "role": "primary",
+        "displayName": "Electric Periwinkle",
+        "canonical": "#858BFF",
+        "tonalRamp": ["#191C4A", "#2B3078", "#444BA8", "#646BD9", "#858BFF", "#A7ACFF", "#CCD0FF", "#EEF0FF"]
+      },
+      "canvas-bg": {
+        "role": "neutral",
+        "displayName": "Mist Backdrop",
+        "canonical": "#E8EEF6",
+        "tonalRamp": ["#1E293B", "#334155", "#52637A", "#7C8EA6", "#A7B6CA", "#CBD5E4", "#E8EEF6", "#F7F9FC"]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Pure Sheet",
+        "canonical": "#FFFFFF",
+        "tonalRamp": ["#111827", "#273244", "#475569", "#74849C", "#A4B2C4", "#D2DCE9", "#F5F8FC", "#FFFFFF"]
+      },
+      "dark-surface": {
+        "role": "neutral",
+        "displayName": "Hull Surface",
+        "canonical": "#1D2431",
+        "tonalRamp": ["#0A0E16", "#121722", "#1D2431", "#273145", "#3B4863", "#5D6D8A", "#93A0B4", "#EDF2FB"]
+      },
+      "semantic-warning": {
+        "role": "tertiary",
+        "displayName": "Match Amber",
+        "canonical": "#F59E0B",
+        "tonalRamp": ["#451A03", "#78350F", "#B45309", "#D97706", "#F59E0B", "#FBBF24", "#FDE68A", "#FFFBEB"]
+      },
+      "semantic-danger": {
+        "role": "tertiary",
+        "displayName": "Signal Crimson",
+        "canonical": "#D92D20",
+        "tonalRamp": ["#450A0A", "#7F1D1D", "#B42318", "#D92D20", "#F04438", "#F97066", "#FDA29B", "#FEF3F2"]
+      }
+    },
+    "typographyMeta": {
+      "headline": { "displayName": "Headline", "purpose": "Settings section headings and panel titles." },
+      "title": { "displayName": "Title", "purpose": "Dialog titles and settings sidebar headers." },
+      "body": { "displayName": "Body", "purpose": "UI descriptions, modal copy, and base text." },
+      "control": { "displayName": "Control", "purpose": "Tabs, menus, toolbar tooltips, tree items, and statusbar." },
+      "label": { "displayName": "Label / Meta", "purpose": "Shortcut hints, match counts, line numbers, and kickers." },
+      "code": { "displayName": "Code / Mono", "purpose": "Monaco editor, Analyse results, and search snippets." }
+    },
+    "shadows": [
+      { "name": "control-lift", "value": "0 1px 2px rgba(15, 23, 42, 0.07)", "purpose": "Active tabs and active segmented pill lift." },
+      { "name": "surface-card", "value": "0 10px 26px rgba(15, 23, 42, 0.06)", "purpose": "Light-mode settings groups and theme cards." },
+      { "name": "dialog-elevation", "value": "0 18px 52px rgba(15, 23, 42, 0.16)", "purpose": "Modal confirmations and workbench dialogs." },
+      { "name": "glass-overlay-light", "value": "0 28px 68px rgba(15, 23, 42, 0.16), 0 8px 24px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.7)", "purpose": "Light-mode Liquid Glass / Acrylic popovers and command palette." },
+      { "name": "glass-overlay-dark", "value": "0 30px 70px rgba(0, 0, 0, 0.34), 0 8px 24px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.08)", "purpose": "Dark-mode smoked glass / Acrylic popovers with top specular hairline." }
+    ],
+    "motion": [
+      { "name": "duration-instant", "value": "120ms", "purpose": "Hover fills, press feedback, and fast overlay exits." },
+      { "name": "duration-standard", "value": "180ms", "purpose": "Popovers, menus, find dock reveal, and settings panel transitions." },
+      { "name": "duration-switch", "value": "220ms", "purpose": "Toggle switches and sliding mode pills." },
+      { "name": "ease-decelerate", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Confident arrivals for floating docks, palettes, and dialogs." },
+      { "name": "ease-switch", "value": "cubic-bezier(0.2, 0.8, 0.2, 1)", "purpose": "Tactile switch thumb and pill travel." },
+      { "name": "spring-outline", "value": "linear(0, .1103, .3409, .5857, .7891, .9318, 1.0161, 1.0548, 1.0632, 1.0549, 1.0399, 1.0246, 1.0121, 1.0035, .9986, .9964, .996, .9966, .9976, .9985, 1)", "purpose": "Damped physics spring for page-margin outline markers and sliding indicators." }
+    ],
+    "breakpoints": [
+      { "name": "min-window", "value": "1024px" },
+      { "name": "compact-find", "value": "1120px" },
+      { "name": "tight-toolbar", "value": "1180px" },
+      { "name": "medium-find", "value": "1320px" },
+      { "name": "default-window", "value": "1440px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Toolbar Icon Button",
+      "kind": "button",
+      "refersTo": "tool-button",
+      "description": "Compact 28x28 workbench action trigger with subtle indigo hover and tactile press.",
+      "html": "<button class=\"ds-tool-btn\" aria-label=\"查找\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/></svg></button>",
+      "css": ".ds-tool-btn { width: 28px; height: 28px; display: inline-grid; place-items: center; border: 1px solid transparent; border-radius: 6px; color: var(--text-2, #334155); background: transparent; cursor: pointer; transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, transform 90ms ease; } .ds-tool-btn:hover { color: var(--primary, #3238d8); background: var(--primary-2, #eef0fe); border-color: var(--primary-3, #d8dcfb); } .ds-tool-btn:active { transform: scale(0.95); } .ds-tool-btn:focus-visible { outline: 2px solid var(--primary, #3238d8); outline-offset: 2px; }"
+    },
+    {
+      "name": "Document Tab",
+      "kind": "nav",
+      "refersTo": "tab-item-active",
+      "description": "Active document tab with file icon, dirty dot, and hover-reveal close control.",
+      "html": "<div class=\"ds-tab ds-tab-active\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/></svg><span class=\"ds-tab-title\">notes.md</span><span class=\"ds-tab-dot\"></span><button class=\"ds-tab-close\" aria-label=\"关闭\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg></button></div>",
+      "css": ".ds-tab { height: 26px; display: inline-flex; align-items: center; gap: 6px; padding: 0 5px 0 8px; border: 1px solid var(--line, #d2dce9); border-radius: 6px; background: var(--surface, #ffffff); color: var(--text, #111827); font-size: 12px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07); } .ds-tab-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--primary, #3238d8); } .ds-tab-close { width: 20px; height: 20px; border: 0; border-radius: 4px; display: grid; place-items: center; background: transparent; color: var(--text-3, #64748b); cursor: pointer; transition: color 120ms ease, background-color 120ms ease; } .ds-tab-close:hover { color: var(--danger, #d92d20); background: rgba(217, 45, 32, 0.12); }"
+    },
+    {
+      "name": "Find Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Compact 30px search input with crisp indigo focus halo.",
+      "html": "<input class=\"ds-find-input\" type=\"text\" placeholder=\"查找\" value=\"OtterDive\" />",
+      "css": ".ds-find-input { width: 240px; height: 30px; padding: 0 9px; border: 1px solid var(--line, #d2dce9); border-radius: 6px; background: var(--surface, #ffffff); color: var(--text, #111827); font-size: 12px; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; } .ds-find-input:focus { border-color: var(--primary, #3238d8); box-shadow: 0 0 0 2px rgba(50, 56, 216, 0.14); }"
+    },
+    {
+      "name": "macOS 27 Glass Switch",
+      "kind": "custom",
+      "refersTo": "status-pill",
+      "description": "Elongated specular pill toggle with press-stretch thumb physics.",
+      "html": "<button class=\"ds-switch\" role=\"switch\" aria-checked=\"true\"><span class=\"ds-switch-thumb\"></span></button>",
+      "css": ".ds-switch { width: 38px; height: 18px; padding: 1px; border: 1px solid rgba(50, 56, 216, 0.85); border-radius: 999px; background: var(--primary, #3238d8); display: inline-flex; align-items: center; cursor: pointer; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22); } .ds-switch-thumb { width: 22px; height: 14px; border-radius: 999px; background: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.94)); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22); transform: translateX(12px); transition: transform 220ms cubic-bezier(.2, .8, .2, 1), width 160ms ease; } .ds-switch:active .ds-switch-thumb { width: 25px; transform: translateX(9px); }"
+    },
+    {
+      "name": "Glass Popover Surface",
+      "kind": "card",
+      "refersTo": "popover-surface",
+      "description": "Floating Liquid Glass / Acrylic menu surface with specular top rim.",
+      "html": "<div class=\"ds-popover\"><button class=\"ds-menu-row ds-menu-row-active\"><span>格式化文档</span><small>Shift+Alt+F</small></button><button class=\"ds-menu-row\"><span>优化中英文间距</span><small>选区 / 全文</small></button></div>",
+      "css": ".ds-popover { width: 248px; padding: 6px; border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 14px; background: rgba(255, 255, 255, 0.78); backdrop-filter: blur(22px) saturate(1.36); box-shadow: 0 24px 56px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.7); display: grid; gap: 2px; } .ds-menu-row { min-height: 32px; padding: 0 9px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-2, #334155); font-size: 12px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease; } .ds-menu-row:hover, .ds-menu-row-active { color: var(--text, #111827); background: rgba(223, 228, 255, 0.78); border-color: rgba(148, 163, 184, 0.35); } .ds-menu-row small { color: var(--text-3, #64748b); font-size: 11px; }"
+    },
+    {
+      "name": "Status Busy Pill",
+      "kind": "chip",
+      "refersTo": "status-pill",
+      "description": "Statusbar indicator pill carrying semantic streaming scan-bar micro-motion.",
+      "html": "<span class=\"ds-busy-pill\"><span class=\"ds-bars\"><i></i><i></i><i></i></span><span>正在搜索工作区…</span></span>",
+      "css": ".ds-busy-pill { height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid rgba(50, 56, 216, 0.22); background: rgba(50, 56, 216, 0.09); color: var(--primary, #3238d8); font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; } .ds-bars { display: inline-flex; align-items: center; gap: 2px; height: 12px; } .ds-bars i { width: 2px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(0.45); animation: ds-bar 900ms ease-in-out infinite; } .ds-bars i:nth-child(2) { animation-delay: 140ms; } .ds-bars i:nth-child(3) { animation-delay: 280ms; } @keyframes ds-bar { 0%, 100% { transform: scaleY(0.35); opacity: 0.55; } 50% { transform: scaleY(1); opacity: 1; } }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Precision Diving Instrument",
+    "overview": "OtterDive is a local-first desktop workbench for diving into dense text, logs, Markdown documents, and code—then surfacing only what matters. Built in Operate and Read modes, its visual authority comes from restraint, speed, and native belonging rather than marketing flourish. The editing canvas always holds center stage: opaque, quiet, edge-to-edge, and uncluttered, while chrome, search docks, and overlays stay compact and summonable on demand.\n\nThe system balances two first-class desktop citizens without flattening either into generic cross-platform soup. On macOS 27, OtterDive adheres to the refined Liquid Glass paradigm: translucent, optically calibrated navigation and floating controls hovering above a calm, solid content layer, with native menu bar integration, pill-shaped interactive controls, overlay scrollbars, and damped spring kinematics. On Windows 11, OtterDive adheres to Fluent 2: calm Mica-inspired layered neutral backdrops for persistent chrome, frosted Acrylic reserved strictly for transient flyouts and command surfaces, crisp 4–8px geometry, Control Elevation Borders, and WinUI-style 3px vertical accent indicators.\n\nWhere OtterDive earns memorable personality is through tactile, semantic micro-motion—brief, monochrome, instrument-grade vector kinetics (rolling match counters, streaming scan-line loaders that draw into a completion checkmark, sliding mode pills, and damped page-margin outline springs) that clarify state and reward mastery without ever delaying a keystroke.",
+    "keyCharacteristics": [
+      "Light-First Clarity, Calibrated Dark Parity: Crisp daylight surfaces (#FFFFFF / #F5F8FC / #E8EEF6) are the default; deep slate-navy Dark Mode (#121722 / #1D2431 / #151B26) and 8 curated workbench presets preserve exact contrast and legibility.",
+      "Content Deference: Zero decorative cards, hero banners, or permanent empty sidebars; single-file launch opens straight into chrome + tabs + full-bleed editor + statusbar.",
+      "Dual-Platform Native Fidelity: Explicit .platform-macos (macOS 27 Liquid Glass) and .platform-windows (Windows 11 Fluent 2) material, geometry, focus-dimming, and caption conventions.",
+      "Semantic Micro-Motion: Every animation explains spatial continuity, live progress, or confirmed completion, with full prefers-reduced-motion degradation."
+    ],
+    "rules": [
+      { "name": "The One Accent Rule", "body": "Primary indigo (--primary) appears only on active selection, keyboard focus, primary actions, and current-hit markers—never as decorative panel fills.", "section": "colors" },
+      { "name": "The Live Theme Derivation Rule", "body": "All hover tints, borders, and glass mixes must derive from --bg, --surface, --input-surface, --editor, --text, and --primary via color-mix() so all 8 theme presets and custom 6-color palettes stay harmonised.", "section": "colors" },
+      { "name": "The High-Contrast Override Rule", "body": "Under .high-contrast or forced-colors, --line and --line-soft collapse to currentColor, --text-2/--text-3 promote to --text, and backdrop-filter is disabled.", "section": "colors" },
+      { "name": "The Tabular Numerals Rule", "body": "Every live-updating number—line/column counters, byte sizes, word counts, search hit ratios (3 / 128), and image scale percentages—must use font-variant-numeric: tabular-nums so digits never jitter horizontally during scrolling or stepping.", "section": "typography" },
+      { "name": "The Zero-Truncation-Surprise Rule", "body": "File names, paths, and search previews always set min-width: 0 with text-overflow: ellipsis inside flex/grid tracks and expose full paths via title tooltip.", "section": "typography" },
+      { "name": "The Opaque Content Rule", "body": "Never apply backdrop-filter or semi-transparent backgrounds over the Monaco editor, Muya canvas, Markdown reading body, or search result lists.", "section": "elevation" },
+      { "name": "The Focus-Aware Chrome Rule", "body": "Every accent indicator, glass specular tint, and active-tab border must soften gracefully under html.window-inactive.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep the editor canvas opaque, full-bleed, and visible on first paint with no onboarding bloat or empty sidebars when no workspace is open.",
+      "Do separate macOS 27 (.platform-macos: Liquid Glass floating controls, pill geometry, native menu bar, overlay scrollbars) and Windows 11 (.platform-windows: Fluent 2 Mica chrome, Acrylic flyouts, 4–8px crisp geometry, 3px active indicator bars, 46px caption controls).",
+      "Do derive secondary, hover, border, and glass colors through color-mix() against the 6 base theme tokens so every preset and custom palette remains harmonious.",
+      "Do use font-variant-numeric: tabular-nums on all counters, line numbers, file sizes, and match ratios.",
+      "Do pair every micro-animation with a purposeful prefers-reduced-motion: reduce fallback (collapsing spatial motion while keeping opacity/state confirmation legible).",
+      "Do keep high-frequency search flags (Aa, W, .*, \\n, wrap, all-open) one click away in the Find dock.",
+      "Do use Lucide inline SVG icons consistently (14–18px) with explicit aria-label and title tooltips."
+    ],
+    "donts": [
+      "Don't apply Liquid Glass, Acrylic, or backdrop blur over the editing canvas, Markdown reading surface, or search result lists.",
+      "Don't default OtterDive to Dark Mode or treat it as a dark-only neon developer dashboard; light mode (晨光) is the primary reference surface.",
+      "Don't add emojis as UI icons, decorative gradient text, ambient glowing borders, or continuous idle animations when nothing is processing.",
+      "Don't animate layout-thrashing properties (width, height, top, left, margin) on hover or frequent interactions; animate transform, opacity, clip-path, and color/shadow only.",
+      "Don't ship instant hard-cut pops for overlays without respecting exit speed, or slow theatrical entrances (>300ms) that make keyboard-driven shortcuts (Ctrl/Cmd+F, Ctrl/Cmd+P) feel sluggish.",
+      "Don't strip dark-mode glass/Acrylic surfaces of subtle top-edge specular separation or allow contrast to drop below 4.5:1."
+    ]
+  }
+}
