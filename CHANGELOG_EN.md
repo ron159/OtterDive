@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.1 — 2026-12-14
+
+### Fixes & Performance
+
+- Fix slow document switching on Windows by removing the invisible native `Effect::Mica` call on the opaque frameless WebView2 window that caused DWM compositor stalls during repaints.
+- Replace `.platform-windows` universal descendant scrollbar selectors (`.settings-page *`, `.popover *`) and complex `:not(:focus-within, ...)` rules with targeted scrollable-container selectors and low-specificity `:where()` elevation borders, and restore static `"Segoe UI"` ahead of `"Segoe UI Variable"` in the default UI font stack.
+- Optimize the document-switching hot path: lazily render language, encoding, line-ending, recent-file, and settings menus only when open, and update active tab state in place instead of tearing down and recreating all tab DOM nodes on every tab switch.
+
 ## 0.11.0 — 2026-12-12
 
 - **macOS 27 (Calibrated Liquid Glass) UI upgrade**: Elevate grouped toolbar actions into floating glass pill clusters with concentric radii, refine the current-file find dock into a floating glass bar, restore calibrated dark-mode smoked glass with top specular hairlines across settings, add window-inactive optical softening, and wire conservative native Tauri window effects.
