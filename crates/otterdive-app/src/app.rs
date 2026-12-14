@@ -631,22 +631,21 @@ fn persisted_window_state_flags() -> tauri_plugin_window_state::StateFlags {
         | tauri_plugin_window_state::StateFlags::MAXIMIZED
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn apply_native_window_effects(window: &tauri::WebviewWindow) {
     use tauri::window::{Effect, EffectsBuilder};
 
-    #[cfg(target_os = "windows")]
-    let effects = EffectsBuilder::new().effect(Effect::Mica);
-    #[cfg(target_os = "macos")]
     let effects = EffectsBuilder::new()
         .effect(Effect::UnderWindowBackground)
         .state(tauri::window::EffectState::FollowsWindowActiveState);
 
-    // Tauri ignores unsupported materials, and an opaque webview can hide the effect.
     let _ = window.set_effects(effects.build());
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+// Windows keeps an opaque frameless WebView2 window (`decorations: false`);
+// applying DWM Mica without transparency causes compositor stalls on repaint
+// while remaining visually occluded behind the opaque frontend surface.
+#[cfg(not(target_os = "macos"))]
 fn apply_native_window_effects(_window: &tauri::WebviewWindow) {}
 
 pub fn run() {

@@ -1046,6 +1046,7 @@ let analysePanel: AnalysePanelController | null = null;
 const analyseBookmarkLines = new globalThis.Map<number, number[]>();
 let tabMenuDocumentId = 0;
 let renderedTabsSignature = "";
+let renderedTabsStructureSignature = "";
 let renderedWorkspace: WorkspaceDto | null = null;
 let renderedCollapsedDirsSignature = "";
 let draggedTabDocumentId: number | null = null;
@@ -8164,19 +8165,34 @@ function currentMarkdownPreviewWidth() {
 }
 
 function renderTabs() {
-  const signature = JSON.stringify(
+  const structureSignature = JSON.stringify(
     state.documents.map((item) => ({
-      active: item.id === state.activeId,
       dirty: item.dirty,
       id: item.id,
+      language: item.language,
       path: item.path,
       title: item.title,
     })),
   );
+  const signature = `${state.activeId}\u0000${structureSignature}`;
   if (signature === renderedTabsSignature) return;
   renderedTabsSignature = signature;
 
   const tabs = $("tabs");
+  if (structureSignature === renderedTabsStructureSignature && tabs.childElementCount === state.documents.length) {
+    const activeKey = String(state.activeId);
+    for (let i = 0; i < tabs.children.length; i += 1) {
+      const tab = tabs.children[i] as HTMLElement;
+      const active = tab.dataset.documentId === activeKey;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    revealActiveTab();
+    return;
+  }
+  renderedTabsStructureSignature = structureSignature;
+
   const previousScrollLeft = tabs.scrollLeft;
   const moved = tabs.childElementCount > state.documents.length ||
     (tabs.childElementCount === state.documents.length &&
@@ -8634,12 +8650,22 @@ function toggleDirectoryCollapse(path: string) {
 }
 
 function renderMenus() {
-  renderLanguageList(($("languageSearchInput") as HTMLInputElement).value);
-  renderEncodingList("useEncodingList", useEncoding);
-  renderEncodingList("convertEncodingList", convertEncoding);
-  renderLineEndingList();
-  renderSettingsMenu();
-  renderRecentFiles();
+  if (!$("languageMenu").classList.contains("hidden")) {
+    renderLanguageList(($("languageSearchInput") as HTMLInputElement).value);
+  }
+  if (!$("encodingMenu").classList.contains("hidden")) {
+    renderEncodingList("useEncodingList", useEncoding);
+    renderEncodingList("convertEncodingList", convertEncoding);
+  }
+  if (!$("lineEndingMenu").classList.contains("hidden")) {
+    renderLineEndingList();
+  }
+  if (!$("settingsPage").classList.contains("hidden")) {
+    renderSettingsMenu();
+  }
+  if (!$("recentMenu").classList.contains("hidden")) {
+    renderRecentFiles();
+  }
 }
 
 function renderLanguageList(filter = "") {
@@ -11203,6 +11229,16 @@ function toggleMenu(id: "languageMenu" | "encodingMenu" | "lineEndingMenu" | "re
   closeFontDropdowns();
   menu.classList.toggle("hidden", !open);
   if (open) {
+    if (id === "languageMenu") {
+      renderLanguageList(($("languageSearchInput") as HTMLInputElement).value);
+    } else if (id === "encodingMenu") {
+      renderEncodingList("useEncodingList", useEncoding);
+      renderEncodingList("convertEncodingList", convertEncoding);
+    } else if (id === "lineEndingMenu") {
+      renderLineEndingList();
+    } else if (id === "recentMenu") {
+      renderRecentFiles();
+    }
     const triggerId = id === "recentMenu"
       ? "recentButton"
       : id === "languageMenu"

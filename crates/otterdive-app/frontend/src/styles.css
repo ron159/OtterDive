@@ -30,7 +30,7 @@
   --glass-blur: 22px;
   --motion-spring: cubic-bezier(.22, 1.28, .36, 1);
   --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --font: "Inter", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", Arial, sans-serif;
+  --font: "Inter", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", Arial, sans-serif;
   --ui-font-size: 14px;
   --editor-font: "Cascadia Code", "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
 }
@@ -7028,11 +7028,11 @@ html:not(.platform-macos) .monaco-scrollable-element > .scrollbar > .slider {
   --control-bottom-edge: var(--line);
 }
 
-.platform-windows :is(
+.platform-windows :where(
   .settings-action, .settings-close, .settings-field, .settings-textarea, .settings-number-control,
   .font-select-trigger, .font-input, .keybinding-search, .settings-list, .theme-card, .keybinding-group,
   .about-block, .field-stack input, #currentFindInput, #currentReplaceInput, #commandInput
-):not(:focus-within, :hover, .active) {
+) {
   border-top-color: var(--control-top-edge);
   border-bottom-color: var(--control-bottom-edge);
 }
@@ -7102,10 +7102,11 @@ html:not(.platform-macos) .monaco-scrollable-element > .scrollbar > .slider {
   }
 }
 
-/* Reset inherited scrollbar-color so WebView2 paints the padded thumb. */
+/* Reset inherited scrollbar-color only on actual scrollable chrome containers. */
 html.platform-windows :is(
-  .settings-page *, .explorer-body, .popover, .popover *, .command-list,
-  .current-find-history-menu, .search-history-menu
+  .settings-nav, .settings-content, .explorer-body, .app-menu, .menu-list,
+  #languageList, #recentList, .tab-overflow-list, .command-list,
+  .current-find-history-menu, .search-history-menu, .font-dropdown-menu
 ) {
   scrollbar-color: auto;
 
