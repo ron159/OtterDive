@@ -175,6 +175,11 @@ jobs:
         working-directory: crates/otterdive-app
         run: tauri build ${{ matrix.build_args }} --features custom-protocol --no-sign --config tauri.validation.conf.json
 
+      - name: Configure ad-hoc signing for the macOS release
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        # Sign the whole app before Tauri packages the DMG and signs the updater archive.
+        run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+
       - name: Build release bundles
         if: startsWith(github.ref, 'refs/tags/v')
         working-directory: crates/otterdive-app
@@ -182,7 +187,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: tauri build ${{ matrix.build_args }} --features custom-protocol
 
-      - name: Verify macOS application architecture
+      - name: Verify macOS application architecture and bundle integrity
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -194,6 +199,10 @@ jobs:
           if [[ "$architectures" != "arm64" ]]; then
             echo "::error::Expected an ARM64-only macOS application, got $architectures"
             exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test -s "$app/Contents/_CodeSignature/CodeResources"
+            codesign --verify --deep --strict --verbose=2 "$app"
           fi
 
       - name: Collect release assets

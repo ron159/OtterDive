@@ -50,7 +50,7 @@ On-demand documents still search and Analyse the complete source file in the bac
 
 Get the [latest stable release](https://github.com/ron159/OtterDive/releases/latest). See the [English changelog](CHANGELOG_EN.md) or [中文更新日志](CHANGELOG.md). OtterDive is under active development. GitHub Releases provide Windows x64, macOS ARM64, and Linux x64 packages. The version badge follows stable releases automatically but may briefly lag because of caching.
 
-The known macOS bundle signing/notarization defect remains unresolved; Gatekeeper approval is not guaranteed. Updater signatures are distinct from Apple Developer ID signing and notarization.
+Starting with 0.11.2, macOS releases use [ad-hoc signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing) for the entire app and verify its integrity before publication. The app lacks Apple Developer ID signing and notarization, so Gatekeeper may still block it. In-app updates use a separate signature.
 
 ## Local Development
 

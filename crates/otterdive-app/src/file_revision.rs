@@ -1,10 +1,30 @@
 use serde::Serialize;
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
 
+// A replacement may share both timestamps and its length with the previous file.
+// Read the identity and timestamps from the same metadata snapshot or open handle.
+#[cfg(unix)]
+fn metadata_and_identity(path: &Path) -> io::Result<(fs::Metadata, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    let id = format!("{}:{}", metadata.dev(), metadata.ino());
+    Ok((metadata, id))
+}
+
+#[cfg(windows)]
+fn metadata_and_identity(path: &Path) -> io::Result<(fs::Metadata, String)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // same-file hashes the volume serial number and file index on Windows.
+    let handle = same_file::Handle::from_path(path)?;
+    let mut id = DefaultHasher::new();
+    handle.hash(&mut id);
+    Ok((handle.as_file().metadata()?, id.finish().to_string()))
+}
+
 // Metadata checks keep polling cheap even for multi-gigabyte log files.
 pub fn revision(path: &Path) -> Result<String, String> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let (metadata, identity) = match metadata_and_identity(path) {
+        Ok(result) => result,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("missing".into()),
         Err(error) => return Err(error.to_string()),
     };
@@ -19,7 +39,7 @@ pub fn revision(path: &Path) -> Result<String, String> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|time| time.as_nanos());
     Ok(format!(
-        "{}:{modified}:{created:?}:{}",
+        "{}:{modified}:{created:?}:{}:{identity}",
         metadata.len(),
         metadata.permissions().readonly()
     ))
@@ -61,6 +81,36 @@ pub async fn file_revisions(paths: Vec<String>) -> Result<Vec<FileRevision>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_with_matching_size_and_timestamps_invalidates_revision() {
+        #[cfg(target_vendor = "apple")]
+        use std::os::darwin::fs::FileTimesExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTimesExt;
+
+        let path =
+            std::env::temp_dir().join(format!("otterdive-same-stamp-{}", std::process::id()));
+        let replacement = path.with_extension("next");
+        let stamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let times = fs::FileTimes::new().set_modified(stamp);
+        #[cfg(any(target_vendor = "apple", windows))]
+        let times = times.set_created(stamp);
+        for (file, text) in [(&path, "before"), (&replacement, "edited")] {
+            fs::write(file, text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        let original = revision(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let current = revision(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_ne!(current, original);
+    }
 
     #[test]
     fn detects_edits_replacement_deletion_and_recreation() {

@@ -1,4 +1,5 @@
 use serde::Serialize;
+#[cfg(any(windows, test))]
 use std::path::Path;
 
 const SHELL_MENU_LABEL: &str = "以 OtterDive 打开";
@@ -54,6 +55,7 @@ fn development_status(label: &str) -> ShellIntegrationStatus {
     }
 }
 
+#[cfg(any(windows, test))]
 fn shell_command(executable: &Path) -> String {
     format!("\"{}\" \"%1\"", executable.display())
 }
