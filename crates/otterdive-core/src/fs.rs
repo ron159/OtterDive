@@ -891,7 +891,18 @@ pub(crate) fn replace_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<(
         }
     }
     temp.as_file().sync_all()?;
+    #[cfg(not(windows))]
     temp.persist(path)?;
+    #[cfg(windows)]
+    {
+        // keep clears FILE_ATTRIBUTE_TEMPORARY. std::fs::rename can fall back
+        // to FileRenameInfoEx when MoveFileExW fails with an open reader.
+        let temporary_path = temp.into_temp_path().keep()?;
+        if let Err(error) = fs::rename(&temporary_path, path) {
+            let _ = fs::remove_file(temporary_path);
+            return Err(error);
+        }
+    }
     Ok(())
 }
 

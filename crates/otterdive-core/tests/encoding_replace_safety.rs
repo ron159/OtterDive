@@ -207,6 +207,21 @@ fn saving_preserves_finder_tags() {
 }
 
 #[test]
+fn an_open_reader_keeps_its_original_file_while_new_readers_see_the_save() {
+    use std::io::Read;
+    let dir = TestDir::new();
+    let path = dir.0.join("日志.txt");
+    fs::write(&path, "original").unwrap();
+    let mut reader = fs::File::open(&path).unwrap();
+    write_text_atomically(&path, "saved", EncodingKind::Utf8).unwrap();
+    let mut original = String::new();
+    reader.read_to_string(&mut original).unwrap();
+    assert_eq!(original, "original");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
 fn readers_always_see_a_complete_file_during_repeated_replacements() {
     use std::sync::{Barrier, atomic::AtomicBool};
     let dir = TestDir::new();

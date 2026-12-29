@@ -4,6 +4,7 @@
 
 - Keep open documents and batch undo in sync when the sidebar closes during a workspace replacement. Previews flag deletions, skipped files and ambiguous capture references.
 - Detect external file replacements during saves and Analyse even when the new file has the same size and timestamps.
+- Fix Windows saves that could fail with “Access is denied” while another process was reading the file.
 - Align regex substitutions such as `$1_ms`, `$<name>`, `$&` and `$$` across the editor and workspace. Fix missed anchors and multiline matches in CRLF and CR files while retaining source coordinates and line endings.
 - Reduce memory use for common large-file and directory searches. Highlight dense results near the viewport while retaining full current-file counts, navigation and replacement coverage.
 - Ignore the selection-only option when searching all open files. Cancel a scan when collapsing search and release pending page reads and caches when closing a workspace.
