@@ -1,4 +1,5 @@
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -67,6 +68,7 @@ pub struct TextMatch {
 #[derive(Debug, Clone)]
 pub struct ReplaceOutcome {
     pub replacements: Vec<String>,
+    pub has_ambiguous_group: bool,
     pub text: String,
     pub count: usize,
     pub matches: Vec<TextMatch>,
@@ -77,6 +79,7 @@ pub struct SearchMatcher {
     literal: Option<memchr::memmem::Finder<'static>>,
     ascii_anchor: Option<usize>,
     whole_word: bool,
+    logical_newlines: bool,
 }
 
 impl SearchMatcher {
@@ -86,6 +89,24 @@ impl SearchMatcher {
             SearchMode::Literal => Some(query.to_owned()),
             SearchMode::Extended => Some(translate_extended(query)),
             SearchMode::Regex => None,
+        };
+        let logical_newlines = match &needle {
+            Some(s) => s.contains('\n') && !s.contains('\r'),
+            None => {
+                let mut lf = query.contains('\n');
+                let mut cr = query.contains('\r');
+                let mut chars = query.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('n') => lf = true,
+                            Some('r') => cr = true,
+                            _ => {}
+                        }
+                    }
+                }
+                lf && !cr
+            }
         };
         let literal = needle
             .as_ref()
@@ -108,6 +129,7 @@ impl SearchMatcher {
             literal,
             ascii_anchor,
             whole_word: options.whole_word,
+            logical_newlines,
         })
     }
 
@@ -179,9 +201,12 @@ impl SearchMatcher {
         visit: impl FnMut(TextMatch) -> bool,
     ) -> usize {
         let mut consumed = start;
+        let input = &text[start..];
+        let normalized = self.search_text(input);
+        let mut offset = source_offsets(input, normalized.len());
         let ranges = self
-            .raw_ranges(&text[start..])
-            .map(|(s, e)| (start + s, start + e))
+            .raw_ranges(&normalized)
+            .map(|(s, e)| (start + offset(s), start + offset(e)))
             .take_while(|&(s, _)| s < stop)
             .filter(|&(s, e)| {
                 consumed = e;
@@ -194,6 +219,9 @@ impl SearchMatcher {
     /// An ASCII literal in UTF-8 or GBK has the same raw bytes. UTF-16 and
     /// Unicode case folding require the selected decoder to establish a miss.
     pub(crate) fn definite_miss(&self, bytes: &[u8]) -> bool {
+        if self.logical_newlines && memchr::memchr(b'\r', bytes).is_some() {
+            return false;
+        }
         let Some(finder) = &self.literal else {
             return false;
         };
@@ -233,53 +261,38 @@ impl SearchMatcher {
 
     pub(crate) fn find_all(&self, text: &str) -> Vec<TextMatch> {
         let mut cursor = IncrementalLineCursor::default();
-        self.ranges(text)
-            .map(|(start, end)| cursor.match_from_range(text, start, end))
+        let normalized = self.search_text(text);
+        let mut offset = source_offsets(text, normalized.len());
+        self.ranges(&normalized)
+            .map(|(start, end)| cursor.match_from_range(text, offset(start), offset(end)))
             .collect()
     }
 
-    pub(crate) fn visit_bounded_matches(
-        &self,
-        source: &str,
-        logical_newlines: bool,
-        visit: impl FnMut(TextMatch) -> bool,
-    ) {
-        // Editor searches can use LF for a logical line break. Keep raw source offsets
-        // and previews, and allocate the alternate view only for newline-aware queries.
-        let normalized;
-        let text = if logical_newlines && memchr::memchr(b'\r', source.as_bytes()).is_some() {
-            let mut value = String::with_capacity(source.len());
-            let mut last = 0;
-            for (offset, _) in source.match_indices('\r') {
-                value.push_str(&source[last..offset]);
-                if source.as_bytes().get(offset + 1) != Some(&b'\n') {
-                    value.push('\n');
-                }
-                last = offset + 1;
+    // Only materialize an LF view for queries using logical line breaks. Raw
+    // CR or CRLF expressions must still match the physical file contents.
+    fn search_text<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        if !self.logical_newlines || !source.contains('\r') {
+            return Cow::Borrowed(source);
+        }
+        let mut value = String::with_capacity(source.len());
+        let mut last = 0;
+        for offset in memchr::memchr_iter(b'\r', source.as_bytes()) {
+            value.push_str(&source[last..offset]);
+            if source.as_bytes().get(offset + 1) != Some(&b'\n') {
+                value.push('\n');
             }
-            value.push_str(&source[last..]);
-            normalized = value;
-            normalized.as_str()
-        } else {
-            source
-        };
-        let mut raw_crlf = source.match_indices("\r\n").peekable();
-        let mut removed = 0;
-        let mut source_offset = |offset: usize| {
-            if text.len() != source.len() {
-                while raw_crlf
-                    .peek()
-                    .is_some_and(|(raw, _)| *raw < offset + removed)
-                {
-                    raw_crlf.next();
-                    removed += 1;
-                }
-            }
-            offset + removed
-        };
+            last = offset + 1;
+        }
+        value.push_str(&source[last..]);
+        Cow::Owned(value)
+    }
+
+    pub(crate) fn visit_bounded_matches(&self, source: &str, visit: impl FnMut(TextMatch) -> bool) {
+        let text = self.search_text(source);
+        let mut source_offset = source_offsets(source, text.len());
         Self::bounded_ranges(
             source,
-            self.ranges(text)
+            self.ranges(&text)
                 .map(|(s, e)| (source_offset(s), source_offset(e))),
             visit,
         );
@@ -335,6 +348,21 @@ impl SearchMatcher {
                 break;
             }
         }
+    }
+}
+
+// Match spans arrive in order, so each removed CR is counted at most once.
+fn source_offsets(source: &str, normalized_len: usize) -> impl FnMut(usize) -> usize + '_ {
+    let mut crlf = source.match_indices("\r\n").peekable();
+    let mut removed = 0;
+    move |offset| {
+        if normalized_len != source.len() {
+            while crlf.peek().is_some_and(|(raw, _)| *raw < offset + removed) {
+                crlf.next();
+                removed += 1;
+            }
+        }
+        offset + removed
     }
 }
 
@@ -401,6 +429,108 @@ pub(crate) fn apply_replace_all_with_matcher(
         .expect("unbounded replacement")
 }
 
+// Use the editor's substitution syntax. Rust's native expansion would parse
+// "$1_ms" as a single, missing group and silently remove the matched text.
+enum ReplacementPart<'a> {
+    Literal(&'a str),
+    Group(usize),
+    Before,
+    After,
+}
+
+fn replacement_parts<'a>(pattern: &Regex, template: &'a str) -> (Vec<ReplacementPart<'a>>, bool) {
+    use ReplacementPart::*;
+    static TOKENS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"\$(\$|&|`|'|<([^>]*)>|([0-9]{1,2})|[a-zA-Z_]\w*|\{\w+\})").unwrap()
+    });
+    let mut parts = Vec::new();
+    let mut ambiguous = false;
+    let mut last = 0;
+    for token in TOKENS.captures_iter(template) {
+        let range = token.get(0).unwrap();
+        if last < range.start() {
+            parts.push(Literal(&template[last..range.start()]));
+        }
+        last = range.end();
+        let part = match &token[1] {
+            "$" => Literal("$"),
+            "&" => Group(0),
+            "`" => Before,
+            "'" => After,
+            _ if token.get(2).is_some() => {
+                let name = &token[2];
+                if let Some(id) = pattern.capture_names().position(|n| n == Some(name)) {
+                    Group(id)
+                } else {
+                    ambiguous = true;
+                    if pattern.capture_names().any(|n| n.is_some()) {
+                        continue;
+                    }
+                    Literal(range.as_str())
+                }
+            }
+            digits if token.get(3).is_some() => {
+                let index = digits.parse::<usize>().unwrap();
+                if (1..pattern.captures_len()).contains(&index) {
+                    Group(index)
+                } else if digits.len() == 2 && (1..pattern.captures_len()).contains(&(index / 10)) {
+                    ambiguous = true;
+                    last -= 1;
+                    Group(index / 10)
+                } else {
+                    ambiguous = true;
+                    Literal(range.as_str())
+                }
+            }
+            _ => {
+                // Legacy $name and ${name} are literal in the editor.
+                ambiguous = true;
+                Literal(range.as_str())
+            }
+        };
+        parts.push(part);
+    }
+    if last < template.len() {
+        parts.push(Literal(&template[last..]));
+    }
+    (parts, ambiguous)
+}
+
+fn expand_replacement(
+    parts: &[ReplacementPart<'_>],
+    captures: &regex::Captures<'_>,
+    source: &str,
+    raw: std::ops::Range<usize>,
+    limit: usize,
+) -> Option<String> {
+    let matched = captures.get(0).unwrap();
+    let original = &source[raw.clone()];
+    let mut expanded = String::new();
+    for part in parts {
+        let fragment = match part {
+            ReplacementPart::Literal(value) => *value,
+            ReplacementPart::Before => &source[..raw.start],
+            ReplacementPart::After => &source[raw.end..],
+            ReplacementPart::Group(0) => original,
+            ReplacementPart::Group(id) => {
+                let Some(group) = captures.get(*id) else {
+                    continue;
+                };
+                // Capture references can be reordered. Map each within this match
+                // so a captured line break retains its original CRLF/CR bytes.
+                let mut offset = source_offsets(original, matched.len());
+                &original
+                    [offset(group.start() - matched.start())..offset(group.end() - matched.start())]
+            }
+        };
+        if fragment.len() > limit - expanded.len() {
+            return None;
+        }
+        expanded.push_str(fragment);
+    }
+    Some(expanded)
+}
+
 pub(crate) fn bounded_replace_with_matcher(
     text: &str,
     replacement: &str,
@@ -413,13 +543,16 @@ pub(crate) fn bounded_replace_with_matcher(
     let mut matches = Vec::new();
     let mut replacements = Vec::new();
     let mut retained = text.len();
-    let mut add = |start, end, expanded: String| {
+    let mut has_ambiguous_group = false;
+    let normalized = matcher.search_text(text);
+    let mut offset = source_offsets(text, normalized.len());
+    let mut add = |start, end, expanded: String, retained: &mut usize| {
         let location = cursor.match_from_range(text, start, end);
-        retained = retained
+        *retained = retained
             .saturating_add(location.line_text.len())
             .saturating_add(location.matched_text.len())
             .saturating_add(expanded.len().saturating_mul(2));
-        if retained > max_bytes || matches.len() >= max_matches {
+        if *retained > max_bytes || matches.len() >= max_matches {
             return None;
         }
         matches.push(location);
@@ -427,21 +560,34 @@ pub(crate) fn bounded_replace_with_matcher(
         Some(())
     };
     if options.mode == SearchMode::Regex && replacement.contains('$') {
-        for captures in matcher.pattern.captures_iter(text) {
+        let (parts, ambiguous) = replacement_parts(&matcher.pattern, replacement);
+        has_ambiguous_group = ambiguous;
+        for captures in matcher.pattern.captures_iter(&normalized) {
             let mat = captures.get(0).unwrap();
             if mat.is_empty()
-                || (matcher.whole_word && !is_whole_word(text, mat.start(), mat.end()))
+                || (matcher.whole_word && !is_whole_word(&normalized, mat.start(), mat.end()))
             {
                 continue;
             }
-            let mut expanded = String::new();
-            captures.expand(replacement, &mut expanded);
-            add(mat.start(), mat.end(), expanded)?;
+            let (start, end) = (offset(mat.start()), offset(mat.end()));
+            let expanded = expand_replacement(
+                &parts,
+                &captures,
+                text,
+                start..end,
+                max_bytes.saturating_sub(retained) / 2,
+            )?;
+            add(start, end, expanded, &mut retained)?;
         }
     } else {
         let replacement = normalized_replacement(replacement, options);
-        for (start, end) in matcher.ranges(text) {
-            add(start, end, replacement.clone())?;
+        for (start, end) in matcher.ranges(&normalized) {
+            add(
+                offset(start),
+                offset(end),
+                replacement.clone(),
+                &mut retained,
+            )?;
         }
     }
     let mut out = String::with_capacity(text.len());
@@ -454,6 +600,7 @@ pub(crate) fn bounded_replace_with_matcher(
     out.push_str(&text[last..]);
     Some(ReplaceOutcome {
         text: out,
+        has_ambiguous_group,
         count: matches.len(),
         matches,
         replacements,
@@ -467,8 +614,20 @@ pub fn replacement_for_match(
     options: &SearchOptions,
 ) -> Result<String, SearchError> {
     if options.mode == SearchMode::Regex {
-        let regex = compile_pattern(query, options)?;
-        Ok(regex.replace(matched_text, replacement).into_owned())
+        let matcher = SearchMatcher::new(query, options)?;
+        let text = matcher.search_text(matched_text);
+        let Some(captures) = matcher.pattern.captures(&text) else {
+            return Ok(matched_text.to_owned());
+        };
+        let mat = captures.get(0).unwrap();
+        let mut offset = source_offsets(matched_text, text.len());
+        let raw = offset(mat.start())..offset(mat.end());
+        let (parts, _) = replacement_parts(&matcher.pattern, replacement);
+        let expanded = expand_replacement(&parts, &captures, matched_text, raw.clone(), usize::MAX)
+            .expect("unbounded replacement");
+        let mut result = matched_text.to_owned();
+        result.replace_range(raw, &expanded);
+        Ok(result)
     } else {
         Ok(normalized_replacement(replacement, options))
     }
@@ -518,6 +677,7 @@ fn compile_pattern(query: &str, options: &SearchOptions) -> Result<Regex, Search
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.match_case)
         .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|err| SearchError::InvalidRegex(err.to_string()))
 }
@@ -590,6 +750,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn substitution_matches_editor_tokens_including_suffixes_and_missing_groups() {
+        let options = SearchOptions {
+            mode: SearchMode::Regex,
+            ..Default::default()
+        };
+        let query = r"(?<word>a)(b)?";
+        for template in ["$<missing>", "$3", "$10", "$word", "${word}"] {
+            assert!(
+                apply_replace_all("a", query, template, &options)
+                    .unwrap()
+                    .has_ambiguous_group
+            );
+        }
+        for template in ["$1_ms", "$<word>", "$2", "$$word", "$$<missing>", "$&"] {
+            assert!(
+                !apply_replace_all("a", query, template, &options)
+                    .unwrap()
+                    .has_ambiguous_group
+            );
+        }
+        for (replacement, expected) in [
+            ("$1_ms:$1ms:$<word>:$&:$$", "a_ms:ams:a:a:$"),
+            (
+                "$0|$00|$01|$10|$12|$99|$100|$$1|$$&|$<missing>|$2|$<>",
+                "$0|$00|a|a0|a2|$99|a00|$1|$&|||",
+            ),
+            ("$1$1$1$2", "aaa"),
+        ] {
+            let result = apply_replace_all("a", query, replacement, &options).unwrap();
+            assert_eq!(result.text, expected);
+            assert_eq!(
+                replacement_for_match("a", query, replacement, &options).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            apply_replace_all("a", "(a)", "$<word>-$<>", &options)
+                .unwrap()
+                .text,
+            "$<word>-$<>"
+        );
+        assert_eq!(
+            apply_replace_all("xa!", query, "$`:$&:$'", &options)
+                .unwrap()
+                .text,
+            "xx:a:!!"
+        );
+        let matcher = SearchMatcher::new(query, &options).unwrap();
+        assert!(
+            bounded_replace_with_matcher("a long suffix", "$'$'$'", &options, &matcher, 30, 10)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn literal_search_is_case_insensitive_by_default() {
         let options = SearchOptions::default();
         let hits = find_all("Alpha alpha ALPHA", "alpha", &options).unwrap();
@@ -639,7 +854,7 @@ mod tests {
         let matcher = SearchMatcher::new("target", &SearchOptions::default()).unwrap();
         let expected = matcher.find_all(text);
         let mut bounded = Vec::new();
-        matcher.visit_bounded_matches(text, false, |hit| {
+        matcher.visit_bounded_matches(text, |hit| {
             bounded.push(hit);
             true
         });
@@ -663,7 +878,7 @@ mod tests {
             let expected = matcher.find_all(text);
             assert!(!expected.is_empty(), "query {query:?}");
             let mut bounded = Vec::new();
-            matcher.visit_bounded_matches(text, false, |hit| {
+            matcher.visit_bounded_matches(text, |hit| {
                 bounded.push(hit);
                 true
             });
@@ -675,7 +890,7 @@ mod tests {
         for query in ["\r", "\n", "\r\n"] {
             let matcher = SearchMatcher::new(query, &SearchOptions::default()).unwrap();
             let mut count = 0;
-            matcher.visit_bounded_matches(&long_line, false, |hit| {
+            matcher.visit_bounded_matches(&long_line, |hit| {
                 count += 1;
                 assert_eq!(hit.line, 1);
                 assert!(hit.column >= 6001);

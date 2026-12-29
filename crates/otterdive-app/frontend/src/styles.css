@@ -6285,6 +6285,16 @@ body[data-custom-theme="true"] {
   background: var(--surface-2);
 }
 
+#replacePreviewResultList .find-result-group > header {
+  grid-template-columns: 16px 16px minmax(0, 1fr) auto;
+}
+
+.replace-deletion {
+  color: var(--danger);
+  font-style: normal;
+  font-weight: 600;
+}
+
 .find-result-group > header .lucide-icon {
   width: 14px;
   height: 14px;
@@ -7214,7 +7224,7 @@ html.platform-windows :is(
 }
 
 /* The editor can be much narrower than the window with side panes open. */
-.platform-macos .editor-wrap {
+.editor-wrap {
   container: editor-wrap / inline-size;
 }
 

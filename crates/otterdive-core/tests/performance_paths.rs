@@ -8,6 +8,100 @@ use std::fs;
 const BLOCK: usize = 4 * 1024 * 1024;
 
 #[test]
+fn windows_preserve_anchors_logical_newlines_and_raw_spans_at_block_boundaries() {
+    use otterdive_core::fs::search_directory;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.txt");
+    let mut text = "x\n".repeat((BLOCK - 10) / 2);
+    text.push_str("😀 A!\r\nB!\rC!\n");
+    text.push_str(&"z\r\n".repeat(BLOCK / 3));
+    text.push_str("A!\r\nB!\rC!\n");
+    fs::write(&path, &text).unwrap();
+    for (mode, query) in [
+        (SearchMode::Regex, r"^B!$"),
+        (SearchMode::Regex, r"^C!$"),
+        (SearchMode::Regex, r"A!\nB!\nC!"),
+        (SearchMode::Regex, r"A!\r\nB!\rC!"),
+        (SearchMode::Regex, r"\AB!"),
+        (SearchMode::Regex, r"^A!"),
+        (SearchMode::Literal, "A!\nB!\nC!"),
+        (SearchMode::Extended, r"A!\nB!\nC!"),
+    ] {
+        let opts = SearchOptions {
+            mode,
+            match_case: true,
+            ..Default::default()
+        };
+        let expected = find_all(&text, query, &opts).unwrap();
+        if query != r"\AB!" {
+            assert!(!expected.is_empty(), "{query}");
+        }
+        let mut paged = Vec::new();
+        assert!(
+            !search_file_stream(
+                &path,
+                query,
+                &opts,
+                None,
+                &CancellationToken::new(),
+                |report| {
+                    paged.extend(report.hits.into_iter().flat_map(|file| file.matches));
+                    true
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(paged, expected, "{query}");
+        let report = search_directory(dir.path(), query, &opts).unwrap();
+        assert_eq!(report.files_scanned, 1);
+        assert!(!report.truncated && report.skipped.is_empty());
+        let directory: Vec<_> = report
+            .hits
+            .into_iter()
+            .flat_map(|file| file.matches)
+            .collect();
+        assert_eq!(directory, expected, "{query}");
+    }
+}
+
+#[test]
+fn large_directory_files_distinguish_truncation_from_cancellation_and_fallback() {
+    use otterdive_core::EncodingKind;
+    use otterdive_core::fs::{encode_text, search_directory, search_directory_stream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense.txt");
+    let opts = SearchOptions {
+        match_case: true,
+        ..Default::default()
+    };
+    fs::write(&path, "row hit\n".repeat(BLOCK / 8 + 1000)).unwrap();
+    for cancel_early in [false, true] {
+        let token = CancellationToken::new();
+        let mut count = 0;
+        let summary = search_directory_stream(dir.path(), "hit", &opts, &token, 137, |batch| {
+            count += batch
+                .hits
+                .iter()
+                .map(|file| file.matches.len())
+                .sum::<usize>();
+            !cancel_early
+        })
+        .unwrap();
+        assert_eq!(count, if cancel_early { 128 } else { 137 });
+        assert_eq!(summary.truncated, !cancel_early);
+        assert_eq!(summary.cancelled, cancel_early);
+        assert_eq!(summary.files_scanned, 1);
+        assert_eq!(token.is_cancelled(), cancel_early);
+    }
+    let legacy = "a\n".repeat(BLOCK / 4) + "😀 hit";
+    fs::write(&path, encode_text(&legacy, EncodingKind::Utf16Le).unwrap()).unwrap();
+    let report = search_directory(dir.path(), "hit", &opts).unwrap();
+    assert_eq!(report.files_scanned, 1);
+    assert_eq!(report.hits[0].encoding, EncodingKind::Utf16Le);
+    assert_eq!(report.hits[0].matches[0].column, 4);
+}
+
+#[test]
 fn parallel_partitions_preserve_crlf_bom_unicode_and_order_before_rejecting_a_binary_tail() {
     let path = std::env::temp_dir().join(format!("otter-partitions-{}.txt", std::process::id()));
     let mut bytes = vec![0xef, 0xbb, 0xbf];

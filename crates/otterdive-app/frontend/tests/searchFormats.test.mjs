@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { build } from "esbuild";
 import { Range } from "monaco-editor/editor/common/core/range.js";
-import { SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch.js";
+import { Searcher, SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch.js";
+
+const matchers = ts.transpileModule(fs.readFileSync(new URL("../src/searchMatches.ts", import.meta.url), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const { singleLineMatches, firstMatchAtLine } = await import(`data:text/javascript;base64,${Buffer.from(matchers).toString("base64")}`);
 
 const source = fs.readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 const ast = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
@@ -16,7 +21,7 @@ const names = new Set([
   "getSearchMode", "editorSearchQuery", "translateExtended", "currentSearchPatternError",
   "currentSearchSignature", "selectionSignature", "initialSearchResultIndex", "searchDirection",
   "findNextResult", "findPreviousResult", "navigateSearchResult", "navigateMarkdownSearch",
-  "flattenSearchResults", "flattenSearchReport", "openSearchResult", "renderCurrentFindCount",
+  "searchResultAt", "wholeWordBounds", "openSearchResult", "renderCurrentFindCount",
   "markdownSearchOptions", "markdownMatchesToDto",
 ]);
 const handlers = ts.transpileModule(
@@ -45,6 +50,7 @@ function textModel(text) {
   };
   const getOffsetAt = ({ lineNumber, column }) => starts[lineNumber - 1] + column - 1;
   const model = {
+    getValueLength: () => text.length,
     getValue: preference => withEol(text, preference),
     getEOL: () => eol,
     getLineContent: line => lines[line - 1],
@@ -79,7 +85,7 @@ function setup({ text = "", query, mode = "literal", matchCase = false, wholeWor
   }));
   const visits = [];
   const context = vm.createContext({
-    flattenedReports: new WeakMap(),
+    SearchParams, Searcher, singleLineMatches,
     monaco: { Range },
     $: input,
     document: { querySelector: () => ({ value: mode }) },
@@ -167,6 +173,29 @@ for (const file of formats) {
     }
   });
 }
+
+test("dense single-line searches retain Monaco's offsets, word boundaries, empty matches and case folding", () => {
+  for (const ending of ["\n", "\r\n"]) {
+    const text = ["", "中文 🐾 k K k9 entry ENTRY entry", "a.b.🐾", " "].join(ending).concat(ending).repeat(2000);
+    for (const options of [
+      { query: "entry" }, { query: "a.b", matchCase: true }, { query: "k", wholeWord: true },
+      { query: "^中文 .+? (entry)$", mode: "regex" }, { query: "(?=🐾)|^$", mode: "regex" },
+      { query: "entry\\na", mode: "extended" },
+    ]) {
+      const h = setup({ text, ...options });
+      const doc = h.docs[0];
+      const actual = h.context.modelMatches(doc);
+      doc.model.getValueLength = () => 0; // Force the regular Monaco route on the same text.
+      const expected = h.context.modelMatches(doc);
+      assert.ok(expected.length >= 2000, options.query);
+      assert.deepEqual(Array.from(actual, item => ({ ...item })), Array.from(expected, item => ({ ...item })), options.query);
+      for (const line of [1, 2, 9, 4000, 8000, 9999]) {
+        const index = expected.findIndex(match => match.line >= line);
+        assert.equal(firstMatchAtLine(actual, line), index === -1 ? actual.length : index);
+      }
+    }
+  }
+});
 
 test("all-open search includes every common format and ignores the current selection", () => {
   const h = setup({ files: [...formats, { name: "empty.txt", text: "nothing to find" }], query: "alpha", wholeWord: true });

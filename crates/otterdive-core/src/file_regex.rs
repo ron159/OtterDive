@@ -222,6 +222,7 @@ pub(crate) fn search(
         .syntax(
             syntax::Config::new()
                 .case_insensitive(!options.match_case)
+                .crlf(true)
                 .multi_line(true),
         )
         .dense(
@@ -327,7 +328,7 @@ pub(crate) fn search(
         });
         total += 1;
         if batch.len() == 128 && !send(std::mem::take(&mut batch)) {
-            cancel.cancel();
+            return Ok(Some(false));
         }
     }
     if !batch.is_empty() {

@@ -431,6 +431,7 @@ pub struct SearchReportDto {
 #[serde(rename_all = "camelCase")]
 pub struct ReplacePreviewDto {
     pub preview_id: String,
+    pub has_ambiguous_group: bool,
     pub items: Vec<FileReplacePreviewDto>,
     pub skipped: Vec<String>,
     pub total: usize,
@@ -1776,6 +1777,7 @@ fn replace_preview_to_dto(
 ) -> ReplacePreviewDto {
     ReplacePreviewDto {
         preview_id,
+        has_ambiguous_group: items.iter().any(|item| item.outcome.has_ambiguous_group),
         total: items.iter().map(|item| item.outcome.count).sum(),
         skipped,
         items: items

@@ -8,6 +8,80 @@ use std::{fs, path::PathBuf};
 
 static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn editor_line_breaks_and_captures_preserve_disk_offsets_encoding_and_undo() {
+    let dir = TestDir::new();
+    let path = dir.0.join("document.txt");
+    let text = "😀 开始\r\nalpha\r\nbeta\rid=123\r\n尾行";
+    for encoding in [
+        EncodingKind::Utf8,
+        EncodingKind::Utf8Bom,
+        EncodingKind::Utf16Le,
+    ] {
+        let original = encode_text(text, encoding).unwrap();
+        fs::write(&path, &original).unwrap();
+        for (mode, query, replacement, expected) in [
+            (
+                SearchMode::Regex,
+                r"^alpha$",
+                "OK",
+                "😀 开始\r\nOK\r\nbeta\rid=123\r\n尾行",
+            ),
+            (
+                SearchMode::Regex,
+                r"(?<head>alpha\nbeta)\n(id=(\d+))",
+                "$3_ms:$<head>:$&",
+                "😀 开始\r\n123_ms:alpha\r\nbeta:alpha\r\nbeta\rid=123\r\n尾行",
+            ),
+            (
+                SearchMode::Regex,
+                r"^id=(\d+)$",
+                "$1_ms",
+                "😀 开始\r\nalpha\r\nbeta\r123_ms\r\n尾行",
+            ),
+            (
+                SearchMode::Extended,
+                r"alpha\nbeta",
+                "OK",
+                "😀 开始\r\nOK\rid=123\r\n尾行",
+            ),
+            (
+                SearchMode::Literal,
+                "alpha\nbeta",
+                "OK",
+                "😀 开始\r\nOK\rid=123\r\n尾行",
+            ),
+        ] {
+            let options = SearchOptions {
+                mode,
+                ..Default::default()
+            };
+            let (previews, skipped) =
+                preview_directory_replace(&dir.0, query, replacement, &options).unwrap();
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(previews.len(), 1, "{query}");
+            let preview = &previews[0].outcome;
+            assert_eq!(preview.text, expected);
+            let report = otterdive_core::fs::search_directory(&dir.0, query, &options).unwrap();
+            assert_eq!(report.hits[0].matches, preview.matches);
+            let mut batch = apply_selected_directory_replace(
+                &previews,
+                &[ReplaceSelection {
+                    file_id: 0,
+                    match_ids: vec![0],
+                }],
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                encode_text(expected, encoding).unwrap()
+            );
+            assert_eq!(undo_directory_replace(&mut batch), (1, vec![]));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+}
+
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {

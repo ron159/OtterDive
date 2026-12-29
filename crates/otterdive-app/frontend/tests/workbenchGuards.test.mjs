@@ -13,6 +13,109 @@ function harness(names, globals) {
   return context;
 }
 const noop = () => {};
+test("large document statistics coalesce edits and ignore stale versions and inactive tabs", () => {
+  const doc = { id: 9, version: 1 }, timers = new Map(), scanned = [];
+  let active = doc, refreshes = 0, nextId = 0;
+  const context = harness(["writingStatisticsLabel"], {
+    state: { workbench: { includeCodeInStats: false } },
+    writingStatsCache: new Map(), pendingStats: undefined,
+    isMarkdownLikeDocument: () => true, documentValueLength: () => 900000,
+    documentVersion: d => d.version, documentText: d => String(d.version), commandDocument: () => active,
+    writingSummary: (value, _, code) => {
+      scanned.push([value, code]);
+      return { chinese: Number(value), words: 0, readingMinutes: 1 };
+    },
+    window: {
+      getSelection: () => null, clearTimeout: id => timers.delete(id),
+      setTimeout: cb => { timers.set(++nextId, cb); return nextId; },
+    },
+    isSideEditorActive: () => false, isReadingDocument: () => false, isMarkdownWysiwygActive: () => false,
+    editor: { getSelection: () => null }, renderDocumentStatus: () => refreshes++,
+  });
+  const run = () => { const pending = [...timers.values()]; timers.clear(); pending.forEach(cb => cb()); };
+  for (; doc.version <= 4; doc.version++) context.writingStatisticsLabel(doc);
+  assert.equal(timers.size, 1);
+  run();
+  assert.deepEqual(scanned, []); // Version 4 has already been superseded.
+  context.writingStatisticsLabel(doc);
+  run();
+  doc.version++;
+  assert.match(context.writingStatisticsLabel(doc), /5 汉字/);
+  active = { id: 10 };
+  run();
+  assert.deepEqual(scanned, [["5", false]]);
+  active = doc;
+  context.state.workbench.includeCodeInStats = true;
+  context.writingStatisticsLabel(doc);
+  run();
+  assert.deepEqual(scanned, [["5", false], ["6", true]]);
+  assert.equal(refreshes, 2);
+});
+
+test("closing the sidebar cancels only a pending read and waits for the final channel message", async () => {
+  const cancelled = [];
+  const state = { workspaceSearchStatus: "searching", workspaceSearchRequestId: 3 };
+  const context = harness(["closeRightSidebar", "cancelWorkspaceSearch", "discardWorkspacePreview"], {
+    state, workspaceSearchRunId: 42, workspaceSearchCancelRequested: false, replaceSelections: new Map(),
+    invoke: async (_, args) => cancelled.push(args.runId), $: () => ({ classList: { add: noop, remove: noop } }),
+    closeSearchHistory: noop, renderSearchSidebarResults: noop, renderRightSidebarToggle: noop,
+    requestEditorLayout: noop, focusActiveEditor: noop, scheduleSessionSave: noop,
+  });
+  context.closeRightSidebar();
+  context.closeRightSidebar();
+  assert.deepEqual(cancelled, [42]);
+  assert.equal(context.workspaceSearchCancelRequested, true);
+  assert.equal(state.workspaceSearchRequestId, 3);
+  assert.equal(state.workspaceSearchStatus, "searching");
+  state.workspaceSearchStatus = "previewing";
+  context.closeRightSidebar();
+  assert.equal(state.workspaceSearchRequestId, 4);
+  assert.equal(state.workspaceSearchStatus, "idle");
+});
+
+test("a committed replacement survives closing the sidebar and undo stays bound to the written files", async () => {
+  const item = { path: "/log", fileId: 2, matches: [{ matchId: 1, replacementText: "" }, { matchId: 2, replacementText: "" }] };
+  const preview = { previewId: "p", skipped: ["skipped"], items: [item], hasAmbiguousGroup: true };
+  const state = { workspaceSearchStatus: "idle", workspaceSearchRequestId: 0, documents: [], replacePreview: preview, workbench: {} };
+  const updates = [], calls = [];
+  let resolveWrite, markDispatched, confirmBody;
+  const dispatched = new Promise(resolve => { markDispatched = resolve; });
+  const context = harness(["applyWorkspaceReplace", "undoWorkspaceReplace", "workspaceSearchIsBusy", "finishWorkspaceSearch",
+    "closeRightSidebar", "discardWorkspacePreview"], {
+    state, lastReplaceBatchId: null, lastReplacePreview: null, replaceSelections: new Map([[2, new Set([1])]]),
+    groupWarning: "warning", askConfirm: async options => { confirmBody = options.body; return true; },
+    beginWorkspaceSearch: (_, status) => { state.workspaceSearchStatus = status; return ++state.workspaceSearchRequestId; },
+    invoke: async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === "apply_workspace_replace") return new Promise(resolve => { resolveWrite = resolve; markDispatched(); });
+      assert.equal(args.batchId, "b");
+      return { failures: [], undoneFiles: 1 };
+    },
+    refreshOpenDocumentsAfterReplace: async written => updates.push(written.items.map(file => file.path).join()),
+    $: () => ({ classList: { add: noop, remove: noop } }), renderBusyStatus: noop, closeSearchHistory: noop,
+    renderSearchSidebarResults: noop, renderRightSidebarToggle: noop, requestEditorLayout: noop, focusActiveEditor: noop,
+    scheduleSessionSave: noop, log: noop, failWorkspaceSearch: (_, error) => { throw error; },
+  });
+  const write = context.applyWorkspaceReplace();
+  await dispatched;
+  assert.match(confirmBody, /跳过 1 项/);
+  assert.match(confirmBody, /warning/);
+  assert.match(confirmBody, /1 处将删除/);
+  context.closeRightSidebar();
+  assert.equal(state.workspaceSearchStatus, "applying");
+  assert.equal(state.workspaceSearchRequestId, 1);
+  await assert.rejects(context.undoWorkspaceReplace(), /正在写入/);
+  await context.applyWorkspaceReplace();
+  resolveWrite({ appliedFiles: 1, appliedMatches: 1, batchId: "b", failures: [] });
+  await write;
+  assert.equal(state.replacePreviewApplied, true);
+  assert.equal(state.workspaceSearchStatus, "idle");
+  await context.undoWorkspaceReplace();
+  assert.deepEqual(updates, ["/log", "/log"]);
+  assert.deepEqual(calls, ["apply_workspace_replace", "undo_workspace_replace"]);
+  assert.equal(context.lastReplaceBatchId, null);
+  assert.equal(item.writeStatus, "已撤销");
+});
 test("keeping a deleted clean document schedules recovery after marking it dirty", async () => {
   const doc = { id: 1, title: "deleted.txt", dirty: false, readOnly: false };
   let persisted;
@@ -75,7 +178,9 @@ test("workspace close clears recovery, parallel views and sessions only for its 
   const standalone = { id: 2, origin: "standalone" };
   const state = { workspace: { name: "test" }, documents: [workspace, standalone], activeId: 1, collapsedDirs: new Set() };
   const sessions = new Map([[1, {}], [2, {}]]), stats = new Map([[1, {}], [2, {}]]);
-  const context = harness(["closeWorkspace", "activeDocument"], {
+  const pagedDocuments = new Map([[1, { close: () => calls.push("close:1") }], [2, { close: () => assert.fail("closed unrelated tab") }]]);
+  const context = harness(["closeWorkspace", "activeDocument", "releaseDocumentResources", "discardWorkspacePreview"], {
+    pagedDocuments, replaceSelections: new Map([[1, new Set([0])]]),
     referencePanel: { reset: () => calls.push("reset references") },
     state, confirmDocumentCanClose: async () => true, editor: { saveViewState: () => ({}) },
     rememberMarkdownLocation: noop,
@@ -85,7 +190,9 @@ test("workspace close clears recovery, parallel views and sessions only for its 
     renderAll: noop, renderSettingsMenu: noop, scheduleSessionSave: noop, log: noop,
   });
   await context.closeWorkspace();
-  assert.deepEqual(calls, ["discard:1", "side:1", "dispose", "reset references"]);
+  assert.deepEqual(calls, ["close:1", "discard:1", "side:1", "dispose", "reset references"]);
+  assert.deepEqual([...pagedDocuments.keys()], [2]);
+  assert.equal(context.replaceSelections.size, 0);
   assert.equal(state.documents.length, 1); assert.equal(state.documents[0], standalone);
   assert.equal(state.activeId, standalone.id);
   assert.equal(sessions.has(1), false); assert.equal(stats.has(1), false); assert.equal(sessions.has(2), true); assert.equal(stats.has(2), true);
@@ -180,10 +287,11 @@ test("restoring as a new document still creates a copy when current text matches
 
 test("a missing history source does not abort safe replacement of the remaining preview", async () => {
   const items = [{ fileId: 0, path: "/missing", fileName: "missing" }, { fileId: 1, path: "/good", fileName: "good" }, {fileId: 2, path: "/skip", fileName: "skip"}];
-  const preview = { previewId: "p1", items };
+  for (const item of items) item.matches = [{ matchId: 0, replacementText: "after" }];
+  const preview = { previewId: "p1", items, skipped: [] };
   const state = { replacePreview: preview, documents: [], workbench: { historyEnabled: true } };
   let applied = false;
-  const context = harness(["applyWorkspaceReplace"], {
+  const context = harness(["applyWorkspaceReplace", "workspaceSearchIsBusy"], {
     state, replaceSelections: new Map([[0, new Set([0])], [1, new Set([0])]]), normalizePathForCompare: value => value,
     askConfirm: async () => true, beginWorkspaceSearch: () => 1, finishWorkspaceSearch: () => true,
     invoke: async (command, args) => {

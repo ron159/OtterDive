@@ -12,14 +12,16 @@ export default defineConfig({
     target: "es2022",
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 2200,
+    modulePreload: false,
     rollupOptions: {
       output: {
+        // Keep shared dependencies (notably DOMPurify) out of the diagram chunks.
+        // Plain text and Markdown without diagrams should not fetch the renderers.
+        onlyExplicitManualChunks: true,
         manualChunks(id) {
-          if (id.includes("monaco-editor")) return "monaco";
-          const normalizedId = id.replaceAll("\\", "/");
-          // Prism grammars must stay as dynamic chunks so dependency order is preserved.
-          if (normalizedId.includes("/node_modules/prismjs/components/prism-")) return;
-          if (id.includes("node_modules")) return "vendor";
+          const path = id.replaceAll("\\", "/");
+          if (path.includes("/node_modules/mermaid/") || path.includes("/node_modules/@mermaid-js/")) return "mermaid";
+          if (path.includes("/node_modules/vega-") || path.includes("/node_modules/vega/")) return "vega";
         },
       },
     },

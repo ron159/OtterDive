@@ -100,11 +100,11 @@ test("clicking a result keeps the results scroll position while navigating to it
   let resultScrolls = 0;
   const context = vm.createContext({
     searchResultNavigationDepth: 0,
-    state: { activeResultIndex: 0, searchScope: "workspace" },
-    flattenSearchResults: () => [
+    state: { activeResultIndex: 0, searchScope: "workspace", results: { total: 2 } },
+    searchResultAt: (_, index) => [
       { path: "first.txt", match: { line: 1, column: 1 } },
       { path: "second.txt", match: { line: 200, column: 1 } },
-    ],
+    ][index],
     $: id => id === "findResultsBody" ? body : { checked: false },
     renderCurrentFindCount: () => {},
     renderSearchSidebarResults: () => { body.scrollTop = 0; },

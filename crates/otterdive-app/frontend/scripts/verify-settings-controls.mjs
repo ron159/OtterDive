@@ -63,8 +63,18 @@ async function createFixture(browser, platform, viewport, theme, result) {
 }
 
 async function measurePanel(page) {
-  await page.locator(".settings-sidebar-head strong").hover();
-  await pause(100);
+  // Tabbing out of the last custom input can move focus out of WebKit.
+  // Measure each field with the same active-window appearance.
+  const heading = page.locator(".settings-sidebar-head strong");
+  if (!await page.evaluate(() => document.hasFocus())) await heading.click();
+  await page.waitForFunction(() => document.hasFocus() && !document.documentElement.classList.contains("window-inactive"));
+  await heading.hover();
+  // A 160 ms border transition can still expose an interpolated color after focus returns.
+  await page.waitForFunction(() => {
+    const panel = document.querySelector(".settings-panel.active");
+    return panel && !panel.getAnimations({ subtree: true }).some(animation =>
+      animation instanceof CSSTransition && (animation.pending || animation.playState === "running"));
+  });
   return page.locator(".settings-panel.active").evaluate(panel => {
     const box = element => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right }; };
     const visible = element => getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden" && element.getClientRects().length > 0;

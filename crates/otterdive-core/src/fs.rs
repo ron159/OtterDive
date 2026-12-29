@@ -253,6 +253,45 @@ pub fn search_directory_stream(
                 e.file_type().is_file() && file_glob.matches(e.path())
             })
         });
+    // Small files can be read concurrently. Large files go through the ordered
+    // consumer one at a time, using its block workers rather than nesting a pool
+    // per file or allocating a full document on every directory worker.
+    enum Output {
+        Batch(DirectorySearchReport),
+        Large(PathBuf),
+    }
+    let window = search_window(query, options);
+    let mut consume = |mut batch: DirectorySearchReport| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        summary.files_scanned += batch.files_scanned;
+        summary.truncated |= batch.truncated;
+        for file in &mut batch.hits {
+            let count = file
+                .matches
+                .iter()
+                .take_while(|hit| {
+                    let bytes = hit.line_text.len() + hit.matched_text.len();
+                    if total >= max_results || bytes > MAX_DIRECTORY_PREVIEW_BYTES - preview_bytes {
+                        summary.truncated = true;
+                        return false;
+                    }
+                    total += 1;
+                    preview_bytes += bytes;
+                    true
+                })
+                .count();
+            file.matches.truncate(count);
+        }
+        batch.hits.retain(|f| !f.matches.is_empty());
+        batch.files_scanned = summary.files_scanned;
+        batch.elapsed_ms = started.elapsed().as_millis() as u64;
+        if !emit(batch) {
+            cancel.cancel();
+        }
+        !cancel.is_cancelled() && !summary.truncated
+    };
     if !cancel.is_cancelled() {
         crate::parallel::ordered(
             entries,
@@ -261,93 +300,156 @@ pub fn search_directory_stream(
                 if cancel.is_cancelled() {
                     return;
                 }
-                let mut batch = DirectorySearchReport::default();
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        batch.skipped.push(error.to_string());
-                        send(batch);
+                        send(Output::Batch(DirectorySearchReport {
+                            skipped: vec![error.to_string()],
+                            ..Default::default()
+                        }));
                         return;
                     }
                 };
                 let path = entry.path();
-                batch.files_scanned = 1;
-                let decoded = entry.metadata().map_err(io::Error::from).and_then(|meta| {
-                    if meta.len() > options.max_file_size {
-                        return Err(io::Error::other("文件超过搜索大小限制"));
+                match entry.metadata() {
+                    Ok(meta) if meta.len() > options.max_file_size => {
+                        send(Output::Batch(skipped_file(path, "文件超过搜索大小限制")));
                     }
-                    read_search_text(path, options.max_file_size, cancel, buffer, &matcher)
-                });
-                match decoded {
-                    Err(error) => batch.skipped.push(format!("{}: {error}", path.display())),
-                    Ok(Some(decoded)) => {
-                        let mut matches = Vec::new();
-                        matcher.visit_bounded_matches(&decoded.text, false, |hit| {
-                            if cancel.is_cancelled() {
-                                return false;
-                            }
-                            matches.push(hit);
-                            if matches.len() < 128 {
-                                return true;
-                            }
-                            batch.hits.push(FileHit {
-                                path: path.into(),
-                                encoding: decoded.encoding,
-                                matches: std::mem::take(&mut matches),
-                            });
-                            send(std::mem::take(&mut batch))
-                        });
-                        if !matches.is_empty() {
-                            batch.hits.push(FileHit {
-                                path: path.into(),
-                                encoding: decoded.encoding,
-                                matches,
-                            });
-                        }
+                    Ok(meta) if meta.len() >= STREAM_BLOCK as u64 => {
+                        send(Output::Large(entry.into_path()));
                     }
-                    Ok(None) => {}
-                }
-                if !cancel.is_cancelled() {
-                    send(batch);
+                    Ok(_) => {
+                        scan_directory_text(
+                            path,
+                            options.max_file_size.min(STREAM_BLOCK as u64),
+                            cancel,
+                            buffer,
+                            &matcher,
+                            |batch| send(Output::Batch(batch)),
+                        );
+                    }
+                    Err(error) => {
+                        send(Output::Batch(skipped_file(path, error)));
+                    }
                 }
             },
-            |mut batch| {
+            |result| {
+                let path = match result {
+                    Output::Batch(batch) => return consume(batch),
+                    Output::Large(path) => path,
+                };
                 if cancel.is_cancelled() {
                     return false;
                 }
-                summary.files_scanned += batch.files_scanned;
-                for file in &mut batch.hits {
-                    let count = file
-                        .matches
-                        .iter()
-                        .take_while(|hit| {
-                            let bytes = hit.line_text.len() + hit.matched_text.len();
-                            if total >= max_results
-                                || bytes > MAX_DIRECTORY_PREVIEW_BYTES - preview_bytes
-                            {
-                                summary.truncated = true;
-                                return false;
-                            }
-                            total += 1;
-                            preview_bytes += bytes;
-                            true
-                        })
-                        .count();
-                    file.matches.truncate(count);
+                if let Some(window) = window {
+                    let mut first = true;
+                    let mut keep = true;
+                    let result = search_utf8_blocks(
+                        &path,
+                        None,
+                        cancel,
+                        &matcher,
+                        window,
+                        query,
+                        options,
+                        options.max_file_size,
+                        &mut |mut batch| {
+                            batch.files_scanned = usize::from(std::mem::take(&mut first));
+                            keep = consume(batch);
+                            keep
+                        },
+                    );
+                    if !keep {
+                        return false;
+                    }
+                    match result {
+                        Ok(Some(truncated)) => {
+                            return (!first && !truncated)
+                                || consume(DirectorySearchReport {
+                                    files_scanned: usize::from(first),
+                                    truncated,
+                                    ..Default::default()
+                                });
+                        }
+                        Err(error) => {
+                            let mut batch = skipped_file(&path, error);
+                            batch.files_scanned = usize::from(first);
+                            return consume(batch);
+                        }
+                        Ok(None) => {} // Legacy encoding or a pattern requiring a complete view.
+                    }
                 }
-                batch.hits.retain(|f| !f.matches.is_empty());
-                batch.files_scanned = summary.files_scanned;
-                batch.elapsed_ms = started.elapsed().as_millis() as u64;
-                if !emit(batch) {
-                    cancel.cancel();
-                }
-                !cancel.is_cancelled() && !summary.truncated
+                scan_directory_text(
+                    &path,
+                    options.max_file_size,
+                    cancel,
+                    &mut Vec::new(),
+                    &matcher,
+                    &mut consume,
+                )
             },
         );
     }
     summary.cancelled = cancel.is_cancelled();
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(summary)
+}
+
+fn skipped_file(path: &Path, error: impl std::fmt::Display) -> DirectorySearchReport {
+    DirectorySearchReport {
+        files_scanned: 1,
+        skipped: vec![format!("{}: {error}", path.display())],
+        ..Default::default()
+    }
+}
+
+fn scan_directory_text(
+    path: &Path,
+    limit: u64,
+    cancel: &crate::analyse::CancellationToken,
+    buffer: &mut Vec<u8>,
+    matcher: &SearchMatcher,
+    mut send: impl FnMut(DirectorySearchReport) -> bool,
+) -> bool {
+    let mut batch = DirectorySearchReport {
+        files_scanned: 1,
+        ..Default::default()
+    };
+    match read_search_text(path, limit, cancel, buffer, matcher) {
+        Err(error) => return !cancel.is_cancelled() && send(skipped_file(path, error)),
+        Ok(Some(decoded)) => {
+            let mut matches = Vec::new();
+            let mut keep = true;
+            matcher.visit_bounded_matches(&decoded.text, |hit| {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                matches.push(hit);
+                if matches.len() < 128 {
+                    return true;
+                }
+                batch.hits.push(FileHit {
+                    path: path.into(),
+                    encoding: decoded.encoding,
+                    matches: std::mem::take(&mut matches),
+                });
+                keep = send(std::mem::take(&mut batch));
+                keep
+            });
+            if !keep {
+                return false;
+            }
+            if !matches.is_empty() {
+                batch.hits.push(FileHit {
+                    path: path.into(),
+                    encoding: decoded.encoding,
+                    matches,
+                });
+            }
+        }
+        Ok(None) => {}
+    }
+    !cancel.is_cancelled() && send(batch)
 }
 
 fn read_search_text(
@@ -373,7 +475,7 @@ fn read_search_text(
             return Err(io::Error::other("文件超过搜索大小限制"));
         }
     }
-    if is_probably_binary(&bytes) {
+    if is_probably_binary(bytes) {
         return Err(io::Error::other("跳过二进制文件"));
     }
     if matcher.definite_miss(bytes) {
@@ -403,7 +505,7 @@ pub fn preview_directory_replace(
     enum Preview {
         File(FileReplacePreview, usize),
         Skip(String),
-        Full,
+        Full(PathBuf),
         Empty,
     }
     let entries = walker
@@ -430,7 +532,15 @@ pub fn preview_directory_replace(
             return Err(format!("{}: read-only file", path.display()));
         }
         if meta.len() > limit {
-            return Err(format!("{}: file too large", path.display()));
+            let size = if limit == 20 * 1024 * 1024 {
+                "20 MiB".to_owned()
+            } else {
+                format!("{limit} 字节")
+            };
+            return Err(format!(
+                "{}: 超过替换文件大小限制（{size}）",
+                path.display()
+            ));
         }
         let mut original_bytes = Vec::with_capacity(meta.len() as usize);
         fs::File::open(path)
@@ -470,7 +580,7 @@ pub fn preview_directory_replace(
             available,
             100_000,
         ) else {
-            return Ok(Preview::Full);
+            return Ok(Preview::Full(path.into()));
         };
         if outcome.count == 0 {
             return Ok(Preview::Empty);
@@ -502,7 +612,7 @@ pub fn preview_directory_replace(
             send(prepare(entry).unwrap_or_else(Preview::Skip));
         },
         |result| {
-            match result {
+            let path = match result {
                 Preview::Empty => return true,
                 Preview::Skip(message) => {
                     skipped.push(message);
@@ -534,10 +644,14 @@ pub fn preview_directory_replace(
                         previews.push(file);
                         return true;
                     }
+                    file.path
                 }
-                Preview::Full => {}
-            }
-            skipped.push("替换预览达到 64 MB 或 100000 项限制，请缩小范围后继续".into());
+                Preview::Full(path) => path,
+            };
+            skipped.push(format!(
+                "替换预览达到 64 MB 或 100000 项限制，从 {} 起未继续扫描，请缩小范围后重试",
+                path.display()
+            ));
             false
         },
     );
@@ -1188,32 +1302,40 @@ pub fn search_file_with_matcher(
     matcher: &SearchMatcher,
     mut emit: impl FnMut(DirectorySearchReport) -> bool,
 ) -> Result<bool, SearchError> {
-    let escaped = options.mode != crate::SearchMode::Literal;
-    let logical_newlines = (query.contains('\n') || (escaped && query.contains(r"\n")))
-        && !(query.contains('\r') || (escaped && query.contains(r"\r")));
-    if !logical_newlines
-        && matches!(
+    if matches!(
+        encoding,
+        None | Some(EncodingKind::Utf8 | EncodingKind::Utf8Bom)
+    ) && fs::metadata(path)
+        .is_ok_and(|m| (STREAM_BLOCK as u64..=MAX_FULL_TEXT_BYTES).contains(&m.len()))
+        && let Some(window) = search_window(query, options)
+        && let Some(truncated) = search_utf8_blocks(
+            path,
             encoding,
-            None | Some(EncodingKind::Utf8 | EncodingKind::Utf8Bom)
-        )
-        && fs::metadata(path)
-            .is_ok_and(|m| (STREAM_BLOCK as u64..=MAX_FULL_TEXT_BYTES).contains(&m.len()))
-        && let Some(window) = line_window(query, options)
-    {
-        if let Some(truncated) = search_utf8_blocks(
-            path, encoding, cancel, matcher, window, query, options, &mut emit,
+            cancel,
+            matcher,
+            window,
+            query,
+            options,
+            MAX_FULL_TEXT_BYTES,
+            &mut |batch| {
+                if emit(batch) {
+                    true
+                } else {
+                    cancel.cancel();
+                    false
+                }
+            },
         )
         .map_err(|e| SearchError::ReadFile(e.to_string()))?
-        {
-            return Ok(truncated);
-        }
+    {
+        return Ok(truncated);
     }
     let decoded = read_text_cancellable(path, encoding, cancel)
         .map_err(|e| SearchError::ReadFile(e.to_string()))?;
     let mut batch = Vec::new();
     let mut total = 0;
     let mut truncated = false;
-    matcher.visit_bounded_matches(&decoded.text, logical_newlines, |hit| {
+    matcher.visit_bounded_matches(&decoded.text, |hit| {
         if cancel.is_cancelled() {
             return false;
         }
@@ -1223,17 +1345,17 @@ pub fn search_file_with_matcher(
         }
         total += 1;
         batch.push(hit);
-        if batch.len() == 128 {
-            if !emit(DirectorySearchReport {
+        if batch.len() == 128
+            && !emit(DirectorySearchReport {
                 hits: vec![FileHit {
                     path: path.into(),
                     encoding: decoded.encoding,
                     matches: std::mem::take(&mut batch),
                 }],
                 ..Default::default()
-            }) {
-                cancel.cancel();
-            }
+            })
+        {
+            cancel.cancel();
         }
         !cancel.is_cancelled()
     });
@@ -1252,42 +1374,72 @@ pub fn search_file_with_matcher(
 
 const STREAM_BLOCK: usize = 4 * 1024 * 1024;
 
-fn line_window(query: &str, options: &SearchOptions) -> Option<Option<usize>> {
-    use regex_syntax::hir::{Class, Hir, HirKind};
-    fn safe(hir: &Hir) -> bool {
+#[derive(Clone, Copy)]
+enum SearchWindow {
+    Lines(Option<usize>),
+    AnchoredLines,
+    AcrossLines(usize),
+}
+
+fn search_window(query: &str, options: &SearchOptions) -> Option<SearchWindow> {
+    use regex_syntax::hir::{Class, Hir, HirKind, Look};
+    fn line_local(hir: &Hir) -> bool {
         match hir.kind() {
-            HirKind::Look(_) => false,
+            HirKind::Look(look) => matches!(
+                look,
+                Look::StartLF | Look::EndLF | Look::StartCRLF | Look::EndCRLF
+            ),
             HirKind::Literal(l) => memchr::memchr2(b'\r', b'\n', &l.0).is_none(),
             HirKind::Class(Class::Unicode(c)) => !c.iter().any(|r| {
                 ['\r', '\n']
                     .iter()
                     .any(|c| (r.start()..=r.end()).contains(c))
             }),
-            HirKind::Class(Class::Bytes(c)) => !c.iter().any(|r| {
-                [b'\r', b'\n']
-                    .iter()
-                    .any(|c| (r.start()..=r.end()).contains(c))
-            }),
-            kind => kind.subs().iter().all(safe),
+            HirKind::Class(Class::Bytes(c)) => !c
+                .iter()
+                .any(|r| b"\r\n".iter().any(|c| (r.start()..=r.end()).contains(c))),
+            kind => kind.subs().iter().all(line_local),
         }
     }
-    match options.mode {
-        crate::SearchMode::Literal => {
-            (!query.contains(['\r', '\n'])).then_some(Some(query.len().saturating_mul(4)))
+    let (single_line, max_len, has_look) = match options.mode {
+        crate::SearchMode::Literal | crate::SearchMode::Extended => {
+            let needle = if options.mode == crate::SearchMode::Extended {
+                crate::search::translate_extended(query)
+            } else {
+                query.to_owned()
+            };
+            (
+                !needle.contains(['\r', '\n']),
+                Some(needle.len().saturating_mul(4)),
+                false,
+            )
         }
-        crate::SearchMode::Extended => (!crate::search::translate_extended(query)
-            .contains(['\r', '\n']))
-        .then_some(Some(query.len().saturating_mul(4))),
         crate::SearchMode::Regex => {
             let hir = regex_syntax::ParserBuilder::new()
                 .case_insensitive(!options.match_case)
                 .multi_line(true)
+                .crlf(true)
                 .build()
                 .parse(query)
                 .ok()?;
-            safe(&hir).then(|| hir.properties().maximum_len())
+            (
+                line_local(&hir),
+                hir.properties().maximum_len(),
+                !hir.properties().look_set().is_empty(),
+            )
         }
+    };
+    if single_line {
+        return Some(if has_look {
+            SearchWindow::AnchoredLines
+        } else {
+            SearchWindow::Lines(max_len)
+        });
     }
+    // A logical LF can consume two source bytes. Never invent overlap for an
+    // unbounded pattern, or treat an arbitrary window edge as an anchor.
+    let overlap = max_len?.checked_mul(2)?;
+    (!has_look && overlap <= STREAM_BLOCK).then_some(SearchWindow::AcrossLines(overlap))
 }
 
 // A line may be larger than RAM. Keep the preview context and literal overlap,
@@ -1355,7 +1507,8 @@ fn search_long_lines(
             ..Default::default()
         })
     };
-    while from < size && !truncated && !cancel.is_cancelled() {
+    let mut stopped = false;
+    while from < size && !truncated && !stopped && !cancel.is_cancelled() {
         load(base, STREAM_BLOCK + overlap.max(4096) + 2048, &mut buffer)?;
         let n = valid_len(base, &buffer).ok_or_else(|| io::Error::other("文件内容已变化"))?;
         let text = std::str::from_utf8(&buffer[..n]).map_err(io::Error::other)?;
@@ -1398,7 +1551,8 @@ fn search_long_lines(
                     hit.line += line;
                     batch.push(hit);
                     if batch.len() == 128 && !deliver(std::mem::take(&mut batch)) {
-                        cancel.cancel();
+                        stopped = true;
+                        return false;
                     }
                     !cancel.is_cancelled()
                 }) as u64;
@@ -1434,21 +1588,23 @@ fn search_long_lines(
     Ok(Some(truncated))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_utf8_blocks(
     path: &Path,
     encoding: Option<EncodingKind>,
     cancel: &crate::analyse::CancellationToken,
     matcher: &SearchMatcher,
-    window: Option<usize>,
+    window: SearchWindow,
     query: &str,
     options: &SearchOptions,
+    limit: u64,
     emit: &mut impl FnMut(DirectorySearchReport) -> bool,
 ) -> io::Result<Option<bool>> {
     use crate::parallel::{ordered, read_at, worker_count};
     let file = fs::File::open(path)?;
     let size = file.metadata()?.len();
-    if size > MAX_FULL_TEXT_BYTES {
-        return Ok(None);
+    if size > limit {
+        return Err(io::Error::other("文件超过搜索大小限制"));
     }
     let mut probe = vec![0u8; (64 * 1024).min(size as usize)];
     read_at(&file, 0, &mut probe)?;
@@ -1468,6 +1624,11 @@ fn search_utf8_blocks(
     } else {
         EncodingKind::Utf8
     });
+    if let SearchWindow::AcrossLines(overlap) = window {
+        return search_long_lines(
+            &file, path, bom, size, encoding, overlap, cancel, matcher, emit,
+        );
+    }
     let mut spans = Vec::new();
     let mut start = bom;
     while start < size {
@@ -1482,6 +1643,10 @@ fn search_utf8_blocks(
             // Start the next partition at a complete line. Very long lines use the
             // same bounded-preview matcher on the decoded source.
             let Some(i) = memchr::memchr2(b'\r', b'\n', probe) else {
+                let SearchWindow::Lines(window) = window else {
+                    // A long line cannot be split at an arbitrary anchor.
+                    return Ok(None);
+                };
                 if let Some(overlap) = window.filter(|n| *n <= STREAM_BLOCK) {
                     return search_long_lines(
                         &file, path, bom, size, encoding, overlap, cancel, matcher, emit,
@@ -1568,7 +1733,7 @@ fn search_utf8_blocks(
                     ));
                 }
                 let mut batch = Vec::new();
-                matcher.visit_bounded_matches(text, false, |mut hit| {
+                matcher.visit_bounded_matches(text, |mut hit| {
                     hit.line += line;
                     hit.range.start += (span.0 - bom) as usize;
                     hit.range.end += (span.0 - bom) as usize;
@@ -1613,7 +1778,7 @@ fn search_utf8_blocks(
                     ..Default::default()
                 })
             {
-                cancel.cancel();
+                return false;
             }
             !cancel.is_cancelled() && !truncated
         },

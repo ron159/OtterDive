@@ -12,7 +12,7 @@ const { applyImageMigrations, markdownImageReferences } = await import(`data:tex
 // Run the actual application functions with controlled disk I/O and dialogs.
 const source = fs.readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('main.ts', source, ts.ScriptTarget.Latest, true);
-const names = new Set(['checkExternalFiles', 'saveDocument', 'handleMissingDocument', 'closeDocument',
+const names = new Set(['checkExternalFiles', 'saveDocument', 'handleMissingDocument', 'closeDocument', 'releaseDocumentResources',
   'confirmDocumentCanClose', 'shouldPromptToSave', 'removeOpenDocumentsForDeletedPath', 'confirmCloseAll', 'flushSessionBeforeClose',
   'closingDocumentSignature', 'setClosingEditorsLocked', 'blockInputDuringWindowClose', 'bindWindowCloseGuard', 'requestWindowClose',
   'scheduleAutoSave', 'cancelAutoSave', 'documentSessionKey']);
@@ -63,7 +63,7 @@ function harness(options = {}) {
     scheduleRecovery: doc => { calls.recovery.push(`schedule:${doc.id}`); },
     persistRecovery: async doc => { calls.recovery.push(`persist:${doc.id}`); if(options.recoveryFailure) throw new Error('disk full'); },
     discardRecovery: (_, key) => { calls.recovery.push(`discard:${key}`); },
-    writingStatsCache: new Map(), markdownSessions: new Map(), closeSideEditorFor() {},
+    writingStatsCache: new Map(), markdownSessions: new Map(), pagedDocuments: new Map(), closeSideEditorFor() {},
     syncMarkdownModelFromEditor() {}, cancelAutoSave() {},
     syncActiveBookmarkLines() {}, ensureDraftId: doc => doc.draftId ?? 'draft-1',
     documentVersion: doc => doc.version,

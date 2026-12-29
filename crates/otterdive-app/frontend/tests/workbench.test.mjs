@@ -9,7 +9,7 @@ async function load(name) {
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 }
 const paths = await load('markdownPaths');
-const { writingStats, markdownProse } = await load('writingStats');
+const { writingStats, writingSummary, markdownProse } = await load('writingStats');
 const { normalizeWorkbenchPreferences, markdownExtensionPreferences, spellcheckLanguageSuggestions } = await load('workbenchPreferences');
 const navigation = await load('markdownNavigation');
 
@@ -43,6 +43,10 @@ test('documents in the filesystem root resolve relative links and images from th
 test('writing statistics omit markup metadata and code while counting Unicode graphemes', () => {
   const source = '---\ntitle: hidden\n---\n# 中文\nHello **world** [文档](http://example.com)\n```js\nhidden code\n```\n';
   const stats = writingStats(source, true);
+  for (const includeCode of [true, false]) {
+    const { characters, ...summary } = writingStats(source, true, includeCode);
+    assert.deepEqual(writingSummary(source, true, includeCode), summary);
+  }
   assert.equal(stats.chinese, 4);
   assert.equal(stats.words, 2);
   assert.equal(stats.readingMinutes, 1);

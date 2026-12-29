@@ -12,6 +12,7 @@ const names = new Set([
   "updateStartupDocumentType", "nextUntitledTitle", "documentText", "activeDocument",
   "openDocument", "openPath", "addOrReplaceDocument", "withBusy", "restoredDocumentOrigin", "showOpenFailures",
   "restoreSession", "isDoubleClickDocumentType", "closeDocument", "closeWorkspace", "draftDocumentSnapshots", "ensureDraftId",
+  "releaseDocumentResources", "discardWorkspacePreview",
   "isMarkdownEditMode", "isMarkdownLikeDocument", "isMarkdownLikeLanguage", "applyRestoredDocumentMetadata",
 ]);
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text))
@@ -117,7 +118,7 @@ function harness(snapshot = {}, options = {}) {
     preferredDialogDirectory: () => "/", fileNameFromPath: path => path.split("/").pop(),
     rememberRecentPath: noop, applyDocumentDto: (doc, dto) => Object.assign(doc, dto),
     applyDetectedDocumentLanguage: noop,
-    writingStatsCache: new Map(), markdownSessions: new Map(),
+    writingStatsCache: new Map(), markdownSessions: new Map(), pagedDocuments: new Map(), replaceSelections: new Map(),
     confirmDocumentCanClose: async () => true, isWorkspaceFindView: () => false,
     activateDocument: id => { state.activeId = id; }, log: message => logs.push(message),
   };

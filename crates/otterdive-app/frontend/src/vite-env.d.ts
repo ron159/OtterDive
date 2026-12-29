@@ -29,7 +29,15 @@ declare module "monaco-editor/editor/common/model/textModel" {
   };
 }
 declare module "monaco-editor/editor/common/model/textModelSearch" {
-  export class SearchParams { constructor(query: string, regex: boolean, matchCase: boolean, wordSeparators: null); }
+  export class Searcher {
+    constructor(wordSeparators: null, regex: RegExp);
+    reset(lastIndex: number): void;
+    next(text: string): RegExpExecArray | null;
+  }
+  export class SearchParams {
+    constructor(query: string, regex: boolean, matchCase: boolean, wordSeparators: null);
+    parseSearchRequest(): { regex: RegExp } | null;
+  }
   export class TextModelSearch {
     static findMatches(
       model: Pick<import("monaco-editor/editor").editor.ITextModel, "getEOL" | "getLineContent" | "getOffsetAt" | "getValueInRange"> & { getPositionAt(offset: number): import("monaco-editor/editor").IPosition },

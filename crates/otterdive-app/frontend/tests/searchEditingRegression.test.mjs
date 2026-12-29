@@ -24,7 +24,7 @@ const functionNames = new Set([
   "currentSearchPatternError", "syncSearchControlsToCurrent", "syncCurrentFindControls",
   "captureCurrentSearchSelection", "selectionSignature", "currentSearchSignature",
   "findNextResult", "findPreviousResult", "navigateSearchResult", "openSearchResult",
-  "flattenSearchResults", "flattenSearchReport", "searchDirection",
+  "searchResultAt", "wholeWordBounds", "searchDirection",
 ]);
 const handlers = ts.transpileModule(
   ast.statements.filter(node => ts.isFunctionDeclaration(node) && functionNames.has(node.name?.text))
@@ -57,6 +57,7 @@ function textModel(initialText) {
     ];
   }
   const model = {
+    getValueLength: () => text.length,
     getValue: preference => withEol(text, preference),
     getEOL: () => eol,
     getPositionAt,
@@ -101,7 +102,6 @@ function setup({ text, query, replacement, mode = "regex", matchCase = true, who
     id: index + 1, title: `sample-${index + 1}.txt`, readOnly: false, model: textModel(value),
   }));
   const context = vm.createContext({
-    flattenedReports: new WeakMap(),
     monaco: { Range, editor: { EndOfLinePreference: { TextDefined: 0, LF: 1, CRLF: 2 } } },
     regexReplacementAt,
     currentSearchSelectionDocumentId: 0,

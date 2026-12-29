@@ -5,11 +5,12 @@ import {
   semanticScanBarsSvg, syncSlidingIndicator, triggerNoMatchNudge, triggerTransientClass, updateOdometerText,
 } from "./uiMotion";
 import { createTextBuffer } from "monaco-editor/editor/common/model/textModel";
-import { SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch";
+import { Searcher, SearchParams, TextModelSearch } from "monaco-editor/editor/common/model/textModelSearch";
 import { mountVirtualRows } from "./virtualRows";
 import { utf8Size } from "./utf8Offsets";
 import { PagedDocumentController, pageLocalPosition, type PageTarget } from "./pagedDocument";
 import { regexReplacementAt } from "./searchReplacement";
+import { firstMatchAtLine, singleLineMatches } from "./searchMatches";
 import { textSpacingEdits } from "./textSpacing";
 import { ReadingAnnotationPanel } from "./readingAnnotationPanel";
 import { revealReadingMatch } from "./readingSearch";
@@ -25,7 +26,7 @@ import { mountWorkbenchSettings, syncWorkbenchSettings } from "./workbenchSettin
 import { bindMarkdownDiagramActions } from "./markdownDiagramActions";
 import { isMarkdownFilePath, resolveMarkdownResource, relativeMarkdownResource, splitMarkdownLink } from "./markdownPaths";
 import { applyImageMigrations, markdownImageReferences, type ImageMigration } from "./markdownImages";
-import { writingStats } from "./writingStats";
+import { writingSummary } from "./writingStats";
 import { THEME_PRESETS, resolveThemePalette, matchingThemePreset, normalizeThemeColor, normalizeThemeOverrides, customEditorThemeColors, type ThemeMode, type ThemeColorKey, type ThemePalette, type ThemeOverrides } from "./themePresets";
 import { mapScrollPosition } from "./scrollSync";
 import { findMarkdownAnchor, sourceSelectionToMarkdownCursor, markdownCursorToSourceSelection, captureMarkdownScrollAnchor, restoreMarkdownScrollAnchor, MarkdownHistory, normalizeMarkdownLocations, type MarkdownScrollAnchor, type MarkdownDocumentLocation, type MarkdownHistoryEntry } from "./markdownNavigation";
@@ -304,6 +305,7 @@ interface SearchEvent {
 
 interface ReplacePreviewDto {
   previewId: string;
+  hasAmbiguousGroup?: boolean;
   items: FileReplacePreviewDto[];
   skipped: string[];
   total: number;
@@ -941,6 +943,7 @@ const state = {
   pinnedResults: [] as readonly PinnedResult[],
   replacePreview: null as ReplacePreviewDto | null,
   replacePreviewApplied: false,
+  undoingWorkspaceReplace: false,
   activeResultIndex: -1,
   searchScope: null as SearchScope | null,
   searchQuery: "",
@@ -1017,10 +1020,11 @@ let searchDecorations: {
   report: SearchReportDto;
   total: number;
   version: number;
-  activeIndex: number;
-  ids: globalThis.Map<number, string>;
+  dense: boolean;
+  update: (activeIndex: number) => void;
   clear: () => void;
 } | null = null;
+let searchDecorationFrame = 0;
 let activeSearchDecoration: monaco.editor.IEditorDecorationsCollection | null = null;
 let jumpDecoration: monaco.editor.IEditorDecorationsCollection;
 let jumpFlashTimer = 0;
@@ -1157,7 +1161,8 @@ let workspaceMoveInProgress = false;
 const replaceSelections = new globalThis.Map<number, Set<number>>();
 let lastReplaceBatchId: string | null = null;
 let lastReplacePreview: ReplacePreviewDto | null = null;
-const writingStatsCache = new globalThis.Map<number, { version: number; includeCode: boolean; value: ReturnType<typeof writingStats> }>();
+const writingStatsCache = new globalThis.Map<number, { version: number; includeCode: boolean; value: ReturnType<typeof writingSummary> }>();
+let pendingStats: { id: number; version: number; includeCode: boolean; timer: number } | undefined;
 
 type UnsavedChoice = "save" | "discard" | "cancel";
 type TreeContextTarget = {
@@ -1666,12 +1671,14 @@ function bootstrap() {
     $("editorArea").addEventListener(event, () => { pendingMarkdownLocation = null; }, { capture: true, passive: true });
   }
   editor.onDidScrollChange(() => {
+    scheduleSearchHighlights();
     if (!pendingMarkdownLocation && isMarkdownLikeDocument()) scheduleScrollSessionSave();
     scheduleOutlineActiveHeading();
     syncMarkdownPreviewScroll();
     const line = editor.getVisibleRanges()[0]?.startLineNumber;
     if (line && !pagedScrollGuard) analysePanel?.syncSourceLine(line+(pagedDocuments.get(state.activeId)?.page?.startLine ?? 1)-1);
   });
+  editor.onDidLayoutChange(scheduleSearchHighlights);
   const editorResizeObserver = new ResizeObserver(() => requestEditorLayout(!paneResizeActive()));
   editorResizeObserver.observe($("editor"));
   const pinnedResultsResizeObserver = new ResizeObserver(layoutPinnedSearchResult);
@@ -4482,12 +4489,13 @@ async function searchPagedDocuments(scope: "current" | "open", showPanel: boolea
   const query = $<HTMLInputElement>("findInput").value;
   if (!query) return;
   const patternError = currentSearchPatternError(query); setCurrentFindError(patternError); if (patternError) return;
-  if ($<HTMLInputElement>("searchSelectionInput").checked) {
+  if (scope === "current" && $<HTMLInputElement>("searchSelectionInput").checked) {
     setCurrentFindError("按需文档当前不支持跨页选区查找；取消“仅选区”后执行全文查找"); return;
   }
-  if (workspaceSearchIsBusy()) await cancelWorkspaceSearch();
+  if (state.workspaceSearchStatus === "applying") return;
+  if (state.workspaceSearchStatus === "searching") void cancelWorkspaceSearch();
   if (recordHistory) commitSearchHistory(); resetResultAnalysis();
-  const requestId = beginWorkspaceSearch("search", "searching"); workspaceSearchCancelRequested = false;
+  const requestId = beginWorkspaceSearch("search", "searching");
   const hits = documents.filter(doc => !doc.paged).map(doc => ({ path: doc.path || doc.title, fileName: doc.title, encoding: doc.encoding, matches: modelMatches(doc, false) })).filter(hit => hit.matches.length);
   const hitsByPath = new globalThis.Map<string, FileHitDto>(hits.map(hit => [hit.path, hit]));
   const report: SearchReportDto = { hits, skipped: [], total: hits.reduce((n,hit) => n+hit.matches.length,0) };
@@ -5421,7 +5429,12 @@ async function openWorkspacePath(path: string) {
   const workspace = await withBusy(`读取目录 ${fileNameFromPath(path)}`, () =>
     invoke<WorkspaceDto>("read_workspace", { path }),
   );
-  if (state.workspace?.root !== workspace.root) { referencePanel.reset(); syncBottomResults(); }
+  if (state.workspace?.root !== workspace.root) {
+    discardWorkspacePreview();
+    referencePanel.reset();
+    if (state.searchScope === "workspace") resetSearchResults();
+    else renderSearchSidebarResults();
+  }
   state.workspace = workspace;
   state.mode = "workspace";
   state.showDirectory = true;
@@ -5438,6 +5451,16 @@ async function openWorkspacePath(path: string) {
   log(`工作目录 ${workspace.name}`);
 }
 
+function releaseDocumentResources(doc: OpenDocument) {
+  pagedDocuments.get(doc.id)?.close();
+  pagedDocuments.delete(doc.id);
+  discardRecovery(doc);
+  closeSideEditorFor(doc);
+  writingStatsCache.delete(doc.id);
+  markdownSessions.delete(doc.id);
+  cancelAutoSave(doc.id);
+}
+
 async function closeWorkspace() {
   if (!state.workspace) return;
   const workspaceDocuments = state.documents.filter((doc) => doc.origin === "workspace");
@@ -5450,13 +5473,7 @@ async function closeWorkspace() {
   if (active) rememberMarkdownLocation(active);
   if (active) active.viewState = editor.saveViewState() ?? undefined;
   const workspaceDocumentIds = new Set(workspaceDocuments.map((doc) => doc.id));
-  workspaceDocuments.forEach((doc) => {
-    discardRecovery(doc);
-    closeSideEditorFor(doc);
-    writingStatsCache.delete(doc.id);
-    markdownSessions.delete(doc.id);
-    cancelAutoSave(doc.id);
-  });
+  workspaceDocuments.forEach(releaseDocumentResources);
   workspaceDocuments.forEach((doc) => disposeMarkdownEditor(doc.id));
   state.documents = state.documents.filter((doc) => !workspaceDocumentIds.has(doc.id));
   workspaceDocuments.forEach((doc) => {
@@ -5471,8 +5488,7 @@ async function closeWorkspace() {
   state.showDirectory = false;
   state.collapsedDirs.clear();
   ($("directoryInput") as HTMLInputElement).value = "";
-  state.replacePreview = null;
-  state.replacePreviewApplied = false;
+  discardWorkspacePreview();
   resetSearchResults();
   if (isWorkspaceFindView()) setFindView("find", false);
   if (state.rightTool === "search" && !$("findPopover").classList.contains("hidden")) closeRightSidebar();
@@ -5503,18 +5519,13 @@ async function closeDocument(id: number, confirmClose = true): Promise<boolean> 
   if (doc.saving) { log(`文档正在保存，暂未关闭：${doc.title}`); return false; }
   const index = state.documents.indexOf(doc);
   if (index < 0) return false;
-  if (doc.paged) { pagedDocuments.get(doc.id)?.close(); pagedDocuments.delete(doc.id); }
-  if (doc.paged && state.searchScope !== "workspace" && workspaceSearchIsBusy()) {
+  if (doc.paged && state.searchScope !== "workspace" && state.workspaceSearchStatus === "searching") {
     void cancelWorkspaceSearch(); state.workspaceSearchRequestId++; state.workspaceSearchStatus = "idle";
   }
   rememberMarkdownLocation(doc);
   rememberClosedDocument(doc);
-  discardRecovery(doc);
-  writingStatsCache.delete(doc.id);
-  closeSideEditorFor(doc);
-  cancelAutoSave(doc.id);
+  releaseDocumentResources(doc);
   disposeMarkdownEditor(doc.id);
-  markdownSessions.delete(doc.id);
   state.documents.splice(index, 1);
   cancelDocumentSizeUpdate(doc.id);
   doc.model?.dispose();
@@ -6573,22 +6584,12 @@ function setSearchResults(
   renderSearchDecorations();
 }
 
-function flattenSearchResults() {
-  return state.results ? flattenSearchReport(state.results) : [];
-}
-
-const flattenedReports = new WeakMap<SearchReportDto, { total: number; items: Array<{ path: string; fileName: string; match: TextMatchDto }> }>();
-function flattenSearchReport(report: SearchReportDto) {
-  const cached = flattenedReports.get(report);
-  if (cached?.total === report.total) return cached.items;
-  const items: Array<{ path: string; fileName: string; match: TextMatchDto }> = [];
+function searchResultAt(report: SearchReportDto | null, index: number) {
+  if (!report || index < 0) return;
   for (const hit of report.hits) {
-    for (const match of hit.matches) {
-      items.push({ path: hit.path, fileName: hit.fileName, match });
-    }
+    if (index < hit.matches.length) return { path: hit.path, match: hit.matches[index] };
+    index -= hit.matches.length;
   }
-  flattenedReports.set(report, { total: report.total, items });
-  return items;
 }
 
 function currentSearchSignature(scope = state.searchScope ?? "current") {
@@ -6694,10 +6695,10 @@ async function rerunSearchForNavigation(delta: number) {
 }
 
 async function navigateSearchResult(delta: number) {
-  const items = flattenSearchResults();
-  if (items.length === 0) return;
+  const total = state.results?.total;
+  if (!total) return;
   const nextIndex = state.activeResultIndex + delta;
-  if (!($("wrapSearchInput") as HTMLInputElement).checked && (nextIndex < 0 || nextIndex >= items.length)) {
+  if (!($("wrapSearchInput") as HTMLInputElement).checked && (nextIndex < 0 || nextIndex >= total)) {
     log(delta > 0 ? "已经到最后一个命中" : "已经到第一个命中");
     return;
   }
@@ -6958,12 +6959,13 @@ function handleSearchResultKeydown(event: KeyboardEvent) {
 }
 
 async function openSearchResult(index: number, revealInResults = true, direction: FindDirection = "none") {
-  const items = flattenSearchResults();
-  if (items.length === 0) return;
+  const total = state.results?.total;
+  if (!total) return;
   const normalized = ($("wrapSearchInput") as HTMLInputElement).checked
-    ? ((index % items.length) + items.length) % items.length
-    : Math.min(items.length - 1, Math.max(0, index));
-  const item = items[normalized];
+    ? ((index % total) + total) % total
+    : Math.min(total - 1, Math.max(0, index));
+  const item = searchResultAt(state.results, normalized);
+  if (!item) return;
   const previousIndex = state.activeResultIndex;
   state.activeResultIndex = normalized;
   const body = $("findResultsBody");
@@ -7015,7 +7017,7 @@ async function openHistoricalSearchResult(batchId: number, resultIndex: number) 
     await openSearchResult(resultIndex, false);
     return;
   }
-  const item = flattenSearchReport(entry.report)[resultIndex];
+  const item = searchResultAt(entry.report, resultIndex);
   if (item) {
     searchResultNavigationDepth += 1;
     try {
@@ -7071,9 +7073,19 @@ function resetSearchResults(preserveMarkdownSelection = false) {
   renderCurrentFindCount();
 }
 
-function clearReplacePreview() {
+function discardWorkspacePreview() {
+  if (state.workspaceSearchStatus === "previewing") {
+    state.workspaceSearchRequestId++;
+    state.workspaceSearchStatus = "idle";
+  }
+  replaceSelections.clear();
   state.replacePreview = null;
   state.replacePreviewApplied = false;
+  if (state.panel === "preview") state.panel = "results";
+}
+
+function clearReplacePreview() {
+  discardWorkspacePreview();
   renderSearchSidebarResults();
   log("已清除替换预览");
 }
@@ -7194,7 +7206,7 @@ function currentReplaceContext() {
 }
 
 function currentReplaceMatchIndex(matches: TextMatchDto[]) {
-  const active = flattenSearchResults()[state.activeResultIndex];
+  const active = searchResultAt(state.results, state.activeResultIndex);
   if (active && (active.path === activeDocument().path || active.path === activeDocument().title)) {
     const activeIndex = matches.findIndex((match) =>
       match.line === active.match.line &&
@@ -7289,7 +7301,9 @@ function resultAnalysisRows() {
   if (analysedRows) return analysedRows;
   const source = $<HTMLSelectElement>("resultAnalysisSource").value;
   const report = source === "current" ? state.results : state.searchResultHistory.find(entry => String(entry.id) === source)?.report;
-  return report ? flattenSearchReport(report).map(item => ({ path: item.path, line: item.match.line, column: item.match.column, text: item.match.lineText })) : [];
+  return report ? report.hits.flatMap(hit => hit.matches.map(match => ({
+    path: hit.path, line: match.line, column: match.column, text: match.lineText,
+  }))) : [];
 }
 
 async function runResultAnalysis(action: AnalysisStep["action"]) {
@@ -7386,7 +7400,9 @@ function renderResultAnalysis(body: HTMLElement, summary: HTMLElement) {
 async function cancelWorkspaceSearch() {
   workspaceSearchCancelRequested = true;
   if (workspaceSearchRunId !== null) {
-    try { await invoke("cancel_workspace_search", { runId: workspaceSearchRunId }); }
+    const runId = workspaceSearchRunId;
+    workspaceSearchRunId = null;
+    try { await invoke("cancel_workspace_search", { runId }); }
     catch (error) { log(`取消搜索失败：${String(error)}`); }
   }
 }
@@ -7399,8 +7415,6 @@ async function searchWorkspace() {
   commitSearchHistory();
   resetResultAnalysis();
   const requestId = beginWorkspaceSearch("search", "searching");
-  workspaceSearchCancelRequested = false;
-  workspaceSearchRunId = null;
   const report: SearchReportDto = { hits: [], skipped: [], total: 0, filesScanned: 0, elapsedMs: 0 };
   state.results = report;
   state.activeResultIndex = -1;
@@ -7469,6 +7483,7 @@ async function searchWorkspace() {
 }
 
 async function previewWorkspaceReplace() {
+  if (workspaceSearchIsBusy()) return;
   const root = ($("directoryInput") as HTMLInputElement).value || state.workspace?.root;
   const query = ($("findInput") as HTMLInputElement).value;
   const replacement = ($("replaceInput") as HTMLInputElement).value;
@@ -7498,7 +7513,7 @@ async function previewWorkspaceReplace() {
     $("app").classList.add("right-sidebar-open");
     renderRightSidebarToggle();
     renderSearchSidebarResults();
-    log(`替换预览 ${preview.total} 处修改`);
+    log(`替换预览 ${preview.total} 处修改${preview.skipped.length ? `，跳过 ${preview.skipped.length} 项` : ""}`);
   } catch (error) {
     failWorkspaceSearch(requestId, error);
   }
@@ -7506,9 +7521,11 @@ async function previewWorkspaceReplace() {
 
 interface ReplaceApplyResult { batchId: string; appliedFiles: number; appliedMatches: number; undoneFiles: number; failures: Array<{ path: string; error: string }> }
 
+const groupWarning = "替换串含有未定义或有歧义的捕获组引用，请核对预览。数字组用 $1，命名组用 $<name>，美元符号用 $$。";
+
 async function applyWorkspaceReplace() {
   const preview = state.replacePreview;
-  if (!preview || state.replacePreviewApplied) return;
+  if (!preview || state.replacePreviewApplied || state.undoingWorkspaceReplace || workspaceSearchIsBusy()) return;
   const selections = preview.items.map((item) => ({ fileId: item.fileId, matchIds: [...(replaceSelections.get(item.fileId) ?? [])] })).filter((item) => item.matchIds.length);
   const selectedCounts = new globalThis.Map(selections.map(selection => [selection.fileId, selection.matchIds.length]));
   const selectedFiles = preview.items.filter(item => selectedCounts.has(item.fileId));
@@ -7516,8 +7533,21 @@ async function applyWorkspaceReplace() {
   if (!total) { log("尚未选择要应用的替换"); return; }
   const dirty = state.documents.filter((doc) => doc.dirty && selectedFiles.some((file) => doc.path && normalizePathForCompare(file.path) === normalizePathForCompare(doc.path)));
   if (dirty.length) { await showWorkbenchError(`以下文件有未保存修改，请先保存，或在预览中取消选择：${dirty.map((doc) => doc.title).join("、")}`); return; }
-  const confirmed = await askConfirm({ title: "写入目录替换", subtitle: `${selectedFiles.length} 个文件，${total} 处修改`, body: "仅应用已勾选的预览结果。磁盘版本变化的文件会跳过；完成后可撤销最近一批替换。", okLabel: "应用已选替换", cancelLabel: "取消" });
-  if (!confirmed || preview !== state.replacePreview) return;
+  let deletions = 0;
+  for (const item of selectedFiles) {
+    const selected = replaceSelections.get(item.fileId)!;
+    for (const match of item.matches) {
+      if (match.replacementText === "" && selected.has(match.matchId)) deletions++;
+    }
+  }
+  const body = [
+    preview.skipped.length ? `预览不完整，已跳过 ${preview.skipped.length} 项。` : "",
+    preview.hasAmbiguousGroup ? groupWarning : "",
+    deletions ? `其中 ${deletions} 处将删除匹配的原文。` : "",
+    "仅应用已勾选的预览结果。磁盘版本变化的文件会跳过。完成后可撤销最近一批替换。",
+  ].filter(Boolean).join("\n");
+  const confirmed = await askConfirm({ title: "写入目录替换", subtitle: `${selectedFiles.length} 个文件，${total} 处修改`, body, okLabel: "应用已选替换", cancelLabel: "取消" });
+  if (!confirmed || preview !== state.replacePreview || state.replacePreviewApplied || state.undoingWorkspaceReplace || workspaceSearchIsBusy()) return;
   const requestId = beginWorkspaceSearch("apply", "applying");
   try {
     if (state.workbench.historyEnabled) {
@@ -7532,7 +7562,7 @@ async function applyWorkspaceReplace() {
       }
     }
     const applied = await invoke<ReplaceApplyResult>("apply_workspace_replace", { request: { previewId: preview.previewId, selections } });
-    if (!finishWorkspaceSearch(requestId, applied.failures.length === 0)) return;
+    // A committed write still needs its undo token and document refresh if the panel changed.
     const failures = new globalThis.Map(applied.failures.map(failure => [failure.path, failure.error]));
     const written = selectedFiles.filter(item => !failures.has(item.path));
     for (const item of preview.items) {
@@ -7545,29 +7575,40 @@ async function applyWorkspaceReplace() {
       lastReplaceBatchId = applied.batchId;
       lastReplacePreview = writtenPreview;
     }
-    state.replacePreviewApplied = true;
+    if (state.replacePreview === preview) state.replacePreviewApplied = true;
     await refreshOpenDocumentsAfterReplace(writtenPreview);
-    state.panel = "preview"; renderSearchSidebarResults();
+    if (finishWorkspaceSearch(requestId, applied.failures.length === 0)) renderSearchSidebarResults();
     log(`已替换 ${applied.appliedFiles} 个文件的 ${applied.appliedMatches} 处匹配；跳过 ${applied.failures.length} 个文件`);
     if (applied.failures.length) await showWorkbenchError(applied.failures.map((item) => `${item.path}：${item.error}`).join("\n"));
   } catch (error) { failWorkspaceSearch(requestId, error); }
 }
 
 async function undoWorkspaceReplace() {
+  if (state.undoingWorkspaceReplace || state.workspaceSearchStatus === "applying") throw new Error("目录替换正在写入，请在完成后撤销");
   if (!lastReplaceBatchId || !lastReplacePreview) throw new Error("没有可撤销的目录替换");
-  const result = await invoke<ReplaceApplyResult>("undo_workspace_replace", { batchId: lastReplaceBatchId });
-  const failedPaths = new Set(result.failures.map(failure => failure.path));
-  const undone = lastReplacePreview.items.filter(item => !failedPaths.has(item.path));
-  for (const item of undone) item.writeStatus = "已撤销";
-  await refreshOpenDocumentsAfterReplace({ ...lastReplacePreview, items: undone });
-  lastReplacePreview.items = lastReplacePreview.items.filter(item => failedPaths.has(item.path));
-  if (!lastReplacePreview.items.length) { lastReplaceBatchId = null; lastReplacePreview = null; }
-
-  log(`已撤销 ${result.undoneFiles} 个文件的替换`);
-  if (result.failures.length) await showWorkbenchError(result.failures.map((item) => `${item.path}：${item.error}`).join("\n"));
+  state.undoingWorkspaceReplace = true;
+  try {
+    const result = await invoke<ReplaceApplyResult>("undo_workspace_replace", { batchId: lastReplaceBatchId });
+    const failedPaths = new Set(result.failures.map(failure => failure.path));
+    const undone = lastReplacePreview.items.filter(item => !failedPaths.has(item.path));
+    for (const item of undone) item.writeStatus = "已撤销";
+    const restored = { ...lastReplacePreview, items: undone };
+    lastReplacePreview.items = lastReplacePreview.items.filter(item => failedPaths.has(item.path));
+    if (!lastReplacePreview.items.length) { lastReplaceBatchId = null; lastReplacePreview = null; }
+    await refreshOpenDocumentsAfterReplace(restored);
+    log(`已撤销 ${result.undoneFiles} 个文件的替换`);
+    if (result.failures.length) await showWorkbenchError(result.failures.map((item) => `${item.path}：${item.error}`).join("\n"));
+  } finally {
+    state.undoingWorkspaceReplace = false;
+    renderSearchSidebarResults();
+  }
 }
 
 function beginWorkspaceSearch(action: WorkspaceSearchAction, status: WorkspaceSearchStatus) {
+  if (status === "searching") {
+    workspaceSearchCancelRequested = false;
+    workspaceSearchRunId = null;
+  }
   state.workspaceSearchRequestId += 1;
   state.workspaceSearchAction = action;
   state.workspaceSearchStatus = status;
@@ -7651,6 +7692,18 @@ function searchReplaceRequest(root: string, query: string, replacement: string) 
 function modelMatches(doc: OpenDocument, allowSelection = true): TextMatchDto[] {
   const query = ($("findInput") as HTMLInputElement).value;
   const mode = getSearchMode();
+  const needle = editorSearchQuery(query);
+  const matchCase = $<HTMLInputElement>("matchCaseInput").checked;
+  const wholeWord = $<HTMLInputElement>("wholeWordInput").checked;
+  const selectionOnly = allowSelection && $<HTMLInputElement>("searchSelectionInput").checked;
+  // Keep Monaco's parser and empty-match semantics. Line-local searches can emit
+  // offsets directly, without allocating a Range and resolving two positions per hit.
+  if (!selectionOnly && doc.model && doc.model.getValueLength() >= 64 * 1024) {
+    const pattern = new SearchParams(needle, mode === "regex", matchCase, null).parseSearchRequest();
+    if (pattern && !pattern.regex.multiline) {
+      return singleLineMatches(doc.model.getValue(), new Searcher(null, pattern.regex), wholeWord ? wholeWordBounds : undefined);
+    }
+  }
   if (!doc.model && !allowSelection) {
     const { textBuffer, disposable } = createTextBuffer(doc.text, 1);
     try {
@@ -7663,9 +7716,9 @@ function modelMatches(doc: OpenDocument, allowSelection = true): TextMatchDto[] 
       };
       const last = textBuffer.getLineCount();
       const range = new monaco.Range(1, 1, last, textBuffer.getLineLength(last) + 1);
-      const params = new SearchParams(editorSearchQuery(query), mode === "regex", $<HTMLInputElement>("matchCaseInput").checked, null);
-      return TextModelSearch.findMatches(buffer, params, range, true, Number.MAX_SAFE_INTEGER)
-        .filter(m => !$<HTMLInputElement>("wholeWordInput").checked || wholeWordMatch(buffer, m.range))
+      const params = new SearchParams(needle, mode === "regex", matchCase, null);
+      return TextModelSearch.findMatches(buffer, params, range, false, Number.MAX_SAFE_INTEGER)
+        .filter(m => !wholeWord || wholeWordMatch(buffer, m.range))
         .map(({ range }) => ({
           start: buffer.getOffsetAt(range.getStartPosition()), end: buffer.getOffsetAt(range.getEndPosition()),
           line: range.startLineNumber, column: range.startColumn,
@@ -7674,15 +7727,8 @@ function modelMatches(doc: OpenDocument, allowSelection = true): TextMatchDto[] 
     } finally { disposable.dispose(); }
   }
   const model = ensureDocumentModel(doc);
-  const matches = model.findMatches(
-    editorSearchQuery(query),
-    false,
-    mode === "regex",
-    ($("matchCaseInput") as HTMLInputElement).checked,
-    null,
-    true,
-    Number.MAX_SAFE_INTEGER,
-  ).filter((match) => matchAllowed(doc, match, allowSelection));
+  let matches = model.findMatches(needle, false, mode === "regex", matchCase, null, false, Number.MAX_SAFE_INTEGER);
+  if (wholeWord || selectionOnly) matches = matches.filter((match) => matchAllowed(doc, match, allowSelection));
   return matches.map((match) => {
     const line = model.getLineContent(match.range.startLineNumber);
     return {
@@ -7706,11 +7752,12 @@ function matchAllowed(doc: OpenDocument, match: monaco.editor.FindMatch, allowSe
 }
 
 function wholeWordMatch(model: { getLineContent(line: number): string }, range: monaco.IRange) {
-  const line = model.getLineContent(range.startLineNumber);
-  const start = range.startColumn - 1;
-  const end = range.endColumn - 1;
+  return wholeWordBounds(model.getLineContent(range.startLineNumber), range.startColumn - 1,
+    range.endColumn - 1, model.getLineContent(range.endLineNumber));
+}
+
+function wholeWordBounds(line: string, start: number, end: number, endLine = line) {
   const before = Array.from(line.slice(Math.max(0, start - 2), start)).at(-1) ?? "";
-  const endLine = model.getLineContent(range.endLineNumber);
   const after = Array.from(endLine.slice(end, end + 2))[0] ?? "";
   return !isWordChar(before) && !isWordChar(after);
 }
@@ -9358,8 +9405,10 @@ function renderSearchSidebarResults() {
     title.textContent = "替换预览";
     if (!state.replacePreview || state.replacePreview.total === 0) {
       if (state.replacePreview) {
-        summary.textContent = state.replacePreviewApplied ? "替换已完成" : "没有可替换内容";
-        body.innerHTML = `<div class="find-result-empty"><button class="tool-button" id="clearReplacePreviewButton">${iconSvg("X")}<span>清除预览</span></button></div>`;
+        summary.textContent = state.replacePreview.skipped.length
+          ? `预览不完整 · 跳过 ${state.replacePreview.skipped.length} 项`
+          : state.replacePreviewApplied ? "替换已完成" : "没有可替换内容";
+        body.innerHTML = `${skippedSearchDetails(state.replacePreview)}<div class="find-result-empty"><button class="tool-button" id="clearReplacePreviewButton">${iconSvg("X")}<span>清除预览</span></button></div>`;
         $("clearReplacePreviewButton").addEventListener("click", clearReplacePreview);
       } else {
         summary.textContent = "等待预览";
@@ -9367,11 +9416,13 @@ function renderSearchSidebarResults() {
       }
       return;
     }
-    summary.textContent = `${state.replacePreview.total} 处 · ${state.replacePreview.items.length} 个文件`;
+    const skipped = state.replacePreview.skipped.length;
+    summary.textContent = `${state.replacePreview.total} 处 · ${state.replacePreview.items.length} 个文件${skipped ? ` · 预览不完整，跳过 ${skipped} 项` : ""}`;
     const applyButton = state.replacePreviewApplied
       ? ""
       : `<button class="tool-button primary" id="applyReplaceButton">${iconSvg("Save")}<span>写入文件</span></button>`;
-    body.innerHTML = `<div class="find-result-actions">${applyButton}<button class="tool-button" id="clearReplacePreviewButton">${iconSvg("X")}<span>清除</span></button></div><div class="find-result-list" id="replacePreviewResultList"></div>`;
+    const warning = state.replacePreview.hasAmbiguousGroup ? `<div class="search-skipped" role="alert">${escapeHtml(groupWarning)}</div>` : "";
+    body.innerHTML = `<div class="find-result-actions">${applyButton}<button class="tool-button" id="clearReplacePreviewButton">${iconSvg("X")}<span>清除</span></button></div><div class="find-result-list" id="replacePreviewResultList">${warning}${skippedSearchDetails(state.replacePreview)}</div>`;
     $("applyReplaceButton")?.addEventListener("click", () => void applyWorkspaceReplace());
     $("clearReplacePreviewButton").addEventListener("click", clearReplacePreview);
     const list = $("replacePreviewResultList");
@@ -9500,7 +9551,7 @@ function retryWorkspaceSearch() {
   else void applyWorkspaceReplace();
 }
 
-function skippedSearchDetails(report: SearchReportDto) {
+function skippedSearchDetails(report: Pick<SearchReportDto, "skipped">) {
   if (!report.skipped.length) return "";
   return `<details class="search-skipped"><summary>跳过 ${report.skipped.length} 项（点击查看原因）</summary><pre>${escapeHtml(report.skipped.slice(0, 100).join("\n"))}${report.skipped.length > 100 ? "\n仅展示前 100 项" : ""}</pre></details>`;
 }
@@ -9708,7 +9759,8 @@ function renderProgressiveReplaceResults(
       row.dataset.path = item.path;
       row.dataset.line = String(match.line);
       row.dataset.column = String(match.column);
-      row.innerHTML = `<span class="find-result-line">${match.line}:${match.column}</span><span class="find-result-preview">${escapeHtml(match.matchedText)} <span class="replace-arrow">→</span> ${escapeHtml(match.replacementText)}</span>`;
+      const replacement = match.replacementText === "" ? '<em class="replace-deletion">删除</em>' : escapeHtml(match.replacementText);
+      row.innerHTML = `<span class="find-result-line">${match.line}:${match.column}</span><span class="find-result-preview">${escapeHtml(match.matchedText)} <span class="replace-arrow">→</span> ${replacement}</span>`;
       const choice = document.createElement("div"); choice.className = "workbench-replace-choice";
       const check = document.createElement("input"); check.type = "checkbox"; check.checked = replaceSelections.get(item.fileId)?.has(match.matchId) ?? false;
       check.disabled = state.replacePreviewApplied; check.setAttribute("aria-label", `选择 ${item.fileName} 第 ${match.line} 行的替换`);
@@ -9879,6 +9931,14 @@ async function openResult(path: string, line: number, column: number, hits = sta
   return current;
 }
 
+function scheduleSearchHighlights() {
+  if (!searchDecorations?.dense || searchDecorationFrame) return;
+  searchDecorationFrame = requestAnimationFrame(() => {
+    searchDecorationFrame = 0;
+    if (searchDecorations?.dense) renderSearchDecorations();
+  });
+}
+
 function renderSearchDecorations() {
   if (!activeSearchDecoration) return;
   const doc = activeDocument();
@@ -9889,52 +9949,86 @@ function renderSearchDecorations() {
     activeSearchDecoration.clear();
     return;
   }
-  const path = doc.path || doc.title;
   const version = documentVersion(doc);
-  const rows = flattenSearchReport(report);
-  const activeIndex = state.activeResultIndex;
-  const base = (index: number): monaco.editor.IModelDeltaDecoration => ({
-    range: rangeFromMatch(rows[index].match),
-    options: {
-      className: "search-highlight",
-      overviewRuler: { color: "#f59e0b", position: monaco.editor.OverviewRulerLane.Center },
-      minimap: { color: "#f59e0b", position: monaco.editor.MinimapPosition.Inline },
-    },
-  });
   if (searchDecorations?.doc !== doc || searchDecorations.model !== doc.model
     || searchDecorations.report !== report || searchDecorations.total !== report.total || searchDecorations.version !== version) {
     searchDecorations?.clear();
-    const ids = new globalThis.Map<number, string>();
-    const indices: number[] = [];
-    const model = doc.model;
-    for (let index = 0; index < rows.length; index++) {
-      if (index !== activeIndex && rows[index].path === path) indices.push(index);
-    }
-    editor.deltaDecorations([], indices.map(base)).forEach((id, i) => ids.set(indices[i], id));
-    searchDecorations = {
-      doc, model, report, total: report.total, version, activeIndex, ids,
-      clear() {
-        if (!model.isDisposed()) model.deltaDecorations([...ids.values()], []);
-        ids.clear();
-      },
-    };
-  } else if (searchDecorations.activeIndex !== activeIndex) {
-    const previous = searchDecorations.activeIndex;
-    const oldId = searchDecorations.ids.get(activeIndex);
-    const restorePrevious = rows[previous]?.path === path;
-    const ids = editor.deltaDecorations(oldId ? [oldId] : [], restorePrevious ? [base(previous)] : []);
-    searchDecorations.ids.delete(activeIndex);
-    if (restorePrevious) searchDecorations.ids.set(previous, ids[0]);
-    searchDecorations.activeIndex = activeIndex;
+    searchDecorations = createSearchHighlights(doc, doc.model, report, version);
   }
-  const active = rows[activeIndex];
-  activeSearchDecoration.set(active?.path === path ? [{
-    range: rangeFromMatch(active.match),
-    options: {
-      className: "search-highlight active-search-highlight",
-      stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+  searchDecorations.update(state.activeResultIndex);
+}
+
+function createSearchHighlights(doc: OpenDocument, model: monaco.editor.ITextModel, report: SearchReportDto, version: number) {
+  let offset = 0;
+  let matches: TextMatchDto[] = [];
+  for (const hit of report.hits) {
+    if (hit.path === (doc.path || doc.title)) { matches = hit.matches; break; }
+    offset += hit.matches.length;
+  }
+  const dense = matches.length > 2_000;
+  const ids = new globalThis.Map<number, string>();
+  const markers = {
+    overviewRuler: { color: "#f59e0b", position: monaco.editor.OverviewRulerLane.Center },
+    minimap: { color: "#f59e0b", position: monaco.editor.MinimapPosition.Inline },
+  };
+  const overview: monaco.editor.IModelDeltaDecoration[] = [];
+  if (dense) {
+    // One overview marker per vertical pixel band, including hits outside the viewport.
+    const step = Math.ceil(model.getLineCount() / Math.max(1, editor.getLayoutInfo().height));
+    for (let i = 0; i < matches.length;) {
+      overview.push({ range: rangeFromMatch(matches[i]), options: markers });
+      i = firstMatchAtLine(matches, matches[i].line + step);
+    }
+  }
+  const overviewIds = editor.deltaDecorations([], overview);
+  const options = dense ? { className: "search-highlight" } : { className: "search-highlight", ...markers };
+  let previous: number | undefined;
+  return {
+    doc, model, report, total: report.total, version, dense,
+    clear() {
+      if (!model.isDisposed()) model.deltaDecorations([...ids.values(), ...overviewIds], []);
+      ids.clear();
     },
-  }] : []);
+    update(activeIndex: number) {
+      const current = activeIndex - offset;
+      if (!dense && previous === current) return;
+      const visible = new Set<number>();
+      if (dense) {
+        const columnLimit = editor.getOption(monaco.editor.EditorOption.stopRenderingLineAfter);
+        for (const range of editor.getVisibleRanges()) {
+          // Include the preceding non-overlapping match in case it spans the top edge.
+          const start = Math.max(0, firstMatchAtLine(matches, range.startLineNumber - 8) - 1);
+          const end = firstMatchAtLine(matches, range.endLineNumber + 9);
+          for (let i = start; i < end; i++) {
+            if (columnLimit > 0 && matches[i].column > columnLimit && !matches[i].endPosition) {
+              i = firstMatchAtLine(matches, matches[i].line + 1) - 1;
+            } else visible.add(i);
+          }
+        }
+      } else {
+        for (let i = 0; i < matches.length; i++) visible.add(i);
+      }
+      visible.delete(current);
+      const remove: string[] = [];
+      for (const [index, id] of ids) {
+        if (!visible.delete(index)) { remove.push(id); ids.delete(index); }
+      }
+      if (remove.length || visible.size) {
+        const add = [...visible];
+        editor.deltaDecorations(remove, add.map(i => ({ range: rangeFromMatch(matches[i]), options })))
+          .forEach((id, i) => ids.set(add[i], id));
+      }
+      if (previous === current) return;
+      previous = current;
+      activeSearchDecoration?.set(matches[current] ? [{
+        range: rangeFromMatch(matches[current]),
+        options: {
+          className: "search-highlight active-search-highlight",
+          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+        },
+      }] : []);
+    },
+  };
 }
 
 function rangeFromMatch(match: TextMatchDto) {
@@ -9951,9 +10045,24 @@ function rangeFromMatch(match: TextMatchDto) {
   );
 }
 
+const inspectedDiagramSources = new WeakSet<OpenDocument>();
+function preloadMarkdownDiagrams(doc: OpenDocument) {
+  if (doc.largeFile || inspectedDiagramSources.has(doc)) return;
+  inspectedDiagramSources.add(doc);
+  const source = documentText(doc);
+  const mermaid = /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/im.test(source);
+  const vega = /^ {0,3}(?:`{3,}|~{3,})[ \t]*vega-lite\b/im.test(source);
+  if (!mermaid && !vega) return;
+  // Rendering still handles import failures. A text-only session never loads these chunks.
+  void loadMarkdownModule().catch(() => {});
+  if (mermaid) void import("mermaid").catch(() => {});
+  if (vega) void import("vega-embed").catch(() => {});
+}
+
 function renderMarkdownSurface() {
   const doc = activeDocument();
   const markdownDocument = isMarkdownLikeDocument(doc);
+  if (markdownDocument && doc.markdownEditMode === "source") preloadMarkdownDiagrams(doc);
   $("editorArea").classList.toggle("markdown-reading", markdownDocument && doc.markdownEditMode === "reading");
   const wantsWysiwyg = markdownDocument && doc.markdownEditMode === "wysiwyg";
   disposeInactiveMarkdownEditors(wantsWysiwyg ? doc.id : 0);
@@ -10952,16 +11061,14 @@ function closeFind() {
 }
 
 function closeRightSidebar() {
-  const canceledWorkspaceSearch = workspaceSearchIsBusy();
-  if (canceledWorkspaceSearch) {
-    state.workspaceSearchRequestId += 1;
-    state.workspaceSearchStatus = "idle";
-    state.workspaceSearchError = "";
-  }
+  // Keep the channel alive for the final cancelled event and its partial results.
+  if (state.workspaceSearchStatus === "searching") void cancelWorkspaceSearch();
+  const discardPreview = state.workspaceSearchStatus === "previewing";
+  if (discardPreview) discardWorkspacePreview();
   $("findPopover").classList.add("hidden");
   closeSearchHistory();
   $("app").classList.remove("right-sidebar-open");
-  if (canceledWorkspaceSearch) renderSearchSidebarResults();
+  if (discardPreview) renderSearchSidebarResults();
   renderRightSidebarToggle();
   requestEditorLayout();
   focusActiveEditor();
@@ -13400,10 +13507,26 @@ function isReadingDocument(doc = activeDocument()) {
 
 function writingStatisticsLabel(doc: OpenDocument) {
   if (!isMarkdownLikeDocument(doc) || doc.largeFile || documentValueLength(doc) > 1_000_000) return "";
+  const version = documentVersion(doc);
+  const includeCode = state.workbench.includeCodeInStats;
   let cache = writingStatsCache.get(doc.id);
-  if (!cache || cache.version !== documentVersion(doc) || cache.includeCode !== state.workbench.includeCodeInStats) {
-    cache = { version: documentVersion(doc), includeCode: state.workbench.includeCodeInStats, value: writingStats(documentText(doc), true, state.workbench.includeCodeInStats) };
-    writingStatsCache.set(doc.id, cache);
+  if (!cache || cache.version !== version || cache.includeCode !== includeCode) {
+    const update = () => {
+      cache = { version, includeCode, value: writingSummary(documentText(doc), true, includeCode) };
+      writingStatsCache.set(doc.id, cache);
+    };
+    if (documentValueLength(doc) < 40_000) {
+      update();
+    } else if (pendingStats?.id !== doc.id || pendingStats.version !== version || pendingStats.includeCode !== includeCode) {
+      window.clearTimeout(pendingStats?.timer);
+      const timer = window.setTimeout(() => {
+        pendingStats = undefined;
+        if (commandDocument() !== doc || documentVersion(doc) !== version || state.workbench.includeCodeInStats !== includeCode) return;
+        update();
+        renderDocumentStatus(doc);
+      }, 200);
+      pendingStats = { id: doc.id, version, includeCode, timer };
+    }
   }
   const nativeSelection = window.getSelection();
   const sideSelection = isSideEditorActive() ? commandEditor().getSelection() : null;
@@ -13412,7 +13535,8 @@ function writingStatisticsLabel(doc: OpenDocument) {
     : isReadingDocument(doc)
     ? nativeSelection?.anchorNode && $("markdownPreview").contains(nativeSelection.anchorNode) ? nativeSelection.toString() : ""
     : isMarkdownWysiwygActive(doc) ? markdownEditor?.getSelectionText() : editor.getSelection() && doc.model?.getValueInRange(editor.getSelection()!);
-  const stats = selection ? writingStats(selection, isSideEditorActive() || !isMarkdownWysiwygActive(doc), state.workbench.includeCodeInStats) : cache.value;
+  const stats = selection ? writingSummary(selection, isSideEditorActive() || !isMarkdownWysiwygActive(doc), includeCode) : cache?.value;
+  if (!stats) return "正在统计…";
   return `${selection ? "选区 " : ""}${stats.chinese} 汉字 · ${stats.words} 词 · 约 ${stats.readingMinutes} 分钟`;
 }
 
@@ -13651,7 +13775,7 @@ function bindWorkbenchActions() {
     ["markdown.typewriter", "切换打字机模式", "Markdown", () => updateWorkbenchPreferences({ ...state.workbench, typewriterMode: !state.workbench.typewriterMode }), "viewMenu"],
     ["markdown.checkLinks", "检查 Markdown 链接", "Markdown", checkActiveMarkdownLinks, "editMenu"],
     ["markdown.workspaceLinks", "检查工作区 Markdown 链接", "Markdown", () => referencePanel.show("issues"), "editMenu"],
-    ["markdown.backlinks", "查看当前 Markdown 文档的反向引用", "Markdown", () => referencePanel.show("backlinks"), "editMenu"],
+    ["markdown.backlinks", "查看反向引用", "Markdown", () => referencePanel.show("backlinks"), "editMenu"],
     ["markdown.localizeImages", "将远程图片保存到本地", "Markdown", localizeMarkdownImages, "editMenu"],
     ["markdown.insertToc", "插入正文目录", "Markdown", () => insertMarkdownText("\n[TOC]\n"), "editMenu"],
     ["workspace.undoReplace", "撤销最近一次目录替换", "编辑", undoWorkspaceReplace, "editMenu"],
@@ -13662,7 +13786,7 @@ function bindWorkbenchActions() {
     const button = document.createElement("button");
     button.type = "button"; button.className = "menu-row workbench-menu-row"; button.setAttribute("role", "menuitem");
     button.dataset.workbenchCommand = id;
-    button.title = title;
+    button.title = id === "markdown.backlinks" ? "查看当前 Markdown 文档的反向引用" : title;
     button.innerHTML = `<span class="icon-slot" aria-hidden="true"></span><strong>${escapeHtml(title)}</strong><small></small>`;
     button.addEventListener("click", () => void executeAppCommand(item).catch(showWorkbenchError));
     document.querySelector(`#${menu} .menu-list`)?.append(button);

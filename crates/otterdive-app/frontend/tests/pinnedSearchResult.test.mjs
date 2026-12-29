@@ -6,6 +6,7 @@ import ts from 'typescript';
 const source = fs.readFileSync(new URL('../src/main.ts',import.meta.url),'utf8');
 const ast = ts.createSourceFile('main.ts',source,ts.ScriptTarget.Latest,true);
 const names = new Set(['searchResultPinButton','searchResultSnapshot','handleSearchResultPin','addPinnedResults','setPinnedResultsOpen','renderPinnedSearchResult','unpinSearchResult','nativeResultsAvailable','syncBottomResults','openBottomResults','closeBottomResults','clearSearchResults','resetSearchResults','closeDocument','bottomResultsMaxHeight']);
+names.add('releaseDocumentResources');
 const js = ts.transpileModule(ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.has(n.name?.text)).map(n=>n.getText(ast)).join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 const moduleJs = ts.transpileModule(fs.readFileSync(new URL('../src/pinnedSearchResult.ts',import.meta.url),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText.replace(/^export /gm,'');
 const noop=()=>{};
