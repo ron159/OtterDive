@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.2 — 2026-12-30
+
+- Keep open documents and batch undo in sync when the sidebar closes during a workspace replacement. Previews flag deletions, skipped files and ambiguous capture references.
+- Align regex substitutions such as `$1_ms`, `$<name>`, `$&` and `$$` across the editor and workspace. Fix missed anchors and multiline matches in CRLF and CR files while retaining source coordinates and line endings.
+- Reduce memory use for common large-file and directory searches. Highlight dense results near the viewport while retaining full current-file counts, navigation and replacement coverage.
+- Ignore the selection-only option when searching all open files. Cancel a scan when collapsing search and release pending page reads and caches when closing a workspace.
+- Keep replace controls reachable in narrow windows, align preview headers and shorten the backlinks menu item. Update long Markdown statistics after typing pauses and load diagram components on demand.
+- Exclude Linux packaging tools from downloads and verify that each updater target has exactly one matching OtterDive package.
+
 ## 0.11.1 — 2026-12-14
 
 ### Fixes & Performance
