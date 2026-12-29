@@ -45,7 +45,7 @@ export function buildReleaseAssetName(fileName, artifact) {
 
 export function isSupportedAssetFile(fileName) {
   return (
-    !fileName.endsWith(".sig") &&
+    /^OtterDive[._-]/i.test(fileName) &&
     supportedAssetExtensions.some((extension) => fileName.endsWith(extension))
   );
 }

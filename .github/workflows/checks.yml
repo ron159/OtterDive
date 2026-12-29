@@ -1,0 +1,63 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/otterdive-app/frontend
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/otterdive-app/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: node --test ../../../scripts/*.test.mjs
+      - run: npm run build
+      - name: Check menus and search workflows in Chrome
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts playwright@1.58.2
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs"
+          CHROME_EXECUTABLE="$(command -v google-chrome)"
+          export CHROME_EXECUTABLE
+          export BROWSER_EXECUTABLE="$CHROME_EXECUTABLE"
+          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 1420 --strictPort &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:1420/ >/dev/null
+          node scripts/verify-menu-browser.mjs
+          node scripts/verify-search-workflows.mjs
+
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libayatana-appindicator3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev
+      - run: cargo test --workspace --locked

@@ -51,6 +51,8 @@ test("只识别可发布安装包", () => {
   }
   assert.equal(isSupportedAssetFile("OtterDive.AppImage.sig"), false);
   assert.equal(isSupportedAssetFile("OtterDive.txt"), false);
+  assert.equal(isSupportedAssetFile("linuxdeploy-07333c6-x86_64.AppImage"), false);
+  assert.equal(isSupportedAssetFile("linuxdeploy-plugin-appimage.AppImage"), false);
 });
 
 test("递归收集并复制安装包及其更新签名", async () => {
@@ -64,6 +66,7 @@ test("递归收集并复制安装包及其更新签名", async () => {
     await writeFile(path.join(nested, "OtterDive_0.1.0_x64-setup.exe"), "installer");
     await writeFile(path.join(nested, "OtterDive_0.1.0_x64-setup.exe.sig"), "signature");
     await writeFile(path.join(nested, "ignored.txt"), "ignored");
+    await writeFile(path.join(nested, "linuxdeploy-plugin-appimage.AppImage"), "build helper");
 
     const copied = await collectAndCopyReleaseAssets({
       bundleRoot,

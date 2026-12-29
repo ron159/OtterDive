@@ -27,6 +27,7 @@ test("生成三个平台的 Tauri 更新清单", async () => {
 
   try {
     await mkdir(assetsDir, { recursive: true });
+    await writeFile(path.join(assetsDir, "BuildTool-linux-x64.AppImage"), "helper");
     for (const artifact of artifacts) {
       await writeFile(path.join(assetsDir, artifact), "bundle");
       await writeFile(path.join(assetsDir, `${artifact}.sig`), `signature-${artifact}`);
@@ -49,12 +50,17 @@ test("生成三个平台的 Tauri 更新清单", async () => {
       "windows-x86_64",
     ]);
     assert.match(manifest.platforms["windows-x86_64"].url, /v0\.1\.3\/OtterDive_0\.1\.3_x64-setup-windows-x64\.exe$/);
+    assert.ok(manifest.platforms["linux-x86_64"].url.endsWith(artifacts[2]));
     assert.equal(
       manifest.platforms["windows-x86_64"].url,
       "https://github.com/ron159/OtterDive/releases/download/v0.1.3/OtterDive_0.1.3_x64-setup-windows-x64.exe",
     );
     const fileManifest = JSON.parse(await readFile(path.join(assetsDir, "latest.json"), "utf8"));
     assert.deepEqual(fileManifest, manifest);
+    await writeFile(path.join(assetsDir, "OtterDive_old-linux-x64.AppImage"), "stale");
+    await assert.rejects(generateLatestJson({
+      assetsDir, repository: otterDiveReleaseRepository, releaseTag: "v0.1.3", version: "0.1.3",
+    }), /更新产物不唯一/);
   } finally {
     await rm(assetsDir, { recursive: true, force: true });
   }

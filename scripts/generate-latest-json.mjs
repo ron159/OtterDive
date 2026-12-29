@@ -3,6 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { isSupportedAssetFile } from "./release-assets.mjs";
 
 const updaterTargets = [
   {
@@ -24,7 +25,9 @@ export async function generateLatestJson({ assetsDir, repository, releaseTag, ve
   const platforms = {};
 
   for (const target of updaterTargets) {
-    const artifact = fileNames.find((name) => target.matches(name));
+    const candidates = fileNames.filter((name) => isSupportedAssetFile(name) && target.matches(name));
+    if (candidates.length > 1) throw new Error(`更新产物不唯一: ${target.platform}`);
+    const [artifact] = candidates;
     if (!artifact) throw new Error(`缺少 ${target.platform} 更新产物`);
     const signatureFile = `${artifact}.sig`;
     if (!fileNames.includes(signatureFile)) throw new Error(`缺少更新签名: ${signatureFile}`);
