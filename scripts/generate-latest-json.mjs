@@ -5,36 +5,32 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { isSupportedAssetFile } from "./release-assets.mjs";
 
-const updaterTargets = [
-  {
-    platform: "windows-x86_64",
-    matches: (name) => name.endsWith("-windows-x64.exe"),
-  },
-  {
-    platform: "darwin-aarch64",
-    matches: (name) => name.endsWith("-macos-arm64.app.tar.gz"),
-  },
-  {
-    platform: "linux-x86_64",
-    matches: (name) => name.endsWith("-linux-x64.AppImage"),
-  },
-];
+// Tauri tries os-arch-installer first, then os-arch. Keep the existing defaults
+// for NSIS, macOS and AppImage clients, including older updater versions.
+const updaterTargets = {
+  "windows-x86_64": "-windows-x64.exe",
+  "windows-x86_64-msi": "-windows-x64.msi",
+  "darwin-aarch64": "-macos-arm64.app.tar.gz",
+  "linux-x86_64": "-linux-x64.AppImage",
+  "linux-x86_64-deb": "-linux-x64.deb",
+  "linux-x86_64-rpm": "-linux-x64.rpm",
+};
 
 export async function generateLatestJson({ assetsDir, repository, releaseTag, version, publishedAt = new Date() }) {
   const fileNames = await readdir(assetsDir);
   const platforms = {};
 
-  for (const target of updaterTargets) {
-    const candidates = fileNames.filter((name) => isSupportedAssetFile(name) && target.matches(name));
-    if (candidates.length > 1) throw new Error(`更新产物不唯一: ${target.platform}`);
+  for (const [platform, suffix] of Object.entries(updaterTargets)) {
+    const candidates = fileNames.filter((name) => isSupportedAssetFile(name) && name.endsWith(suffix));
+    if (candidates.length > 1) throw new Error(`更新产物不唯一: ${platform}`);
     const [artifact] = candidates;
-    if (!artifact) throw new Error(`缺少 ${target.platform} 更新产物`);
+    if (!artifact) throw new Error(`缺少 ${platform} 更新产物`);
     const signatureFile = `${artifact}.sig`;
     if (!fileNames.includes(signatureFile)) throw new Error(`缺少更新签名: ${signatureFile}`);
     const signature = (await readFile(path.join(assetsDir, signatureFile), "utf8")).trim();
     if (!signature) throw new Error(`更新签名为空: ${signatureFile}`);
 
-    platforms[target.platform] = {
+    platforms[platform] = {
       signature,
       url: `https://github.com/${repository}/releases/download/${releaseTag}/${encodeURIComponent(artifact)}`,
     };

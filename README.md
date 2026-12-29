@@ -50,7 +50,7 @@ ZIP 和二进制文件不会作为文本载入。正常“打开文件”入口�
 
 最新正式版及下载见 [GitHub Releases](https://github.com/ron159/OtterDive/releases/latest)，更新内容见[中文更新日志](CHANGELOG.md)与[English changelog](CHANGELOG_EN.md)。OtterDive 仍在持续开发中，GitHub Releases 提供 Windows x64、macOS ARM64 与 Linux x64 安装包。页首版本徽章会自动跟随正式发布更新，缓存可能造成短暂延迟。
 
-从 0.11.2 起，macOS 发布包使用[整包临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，发布前会校验包内文件的完整性。当前版本没有 Apple Developer ID 签名和公证，Gatekeeper 仍可能阻止打开。应用内更新另用独立的签名校验。
+从 0.11.3 起，macOS 发布包使用[整包临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，发布前会校验包内文件的完整性。当前版本没有 Apple Developer ID 签名和公证，Gatekeeper 仍可能阻止打开。应用内更新另用独立的签名校验。
 
 ## 本地开发
 
