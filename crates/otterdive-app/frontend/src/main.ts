@@ -4484,11 +4484,17 @@ function bindPagedDocumentControls() {
   return syncWheel;
 }
 
+function validatePagedSearchPattern(query: string) {
+  const error = currentSearchPatternError(query);
+  if (error && hasCurrentSearchResults()) resetSearchResults(true);
+  setCurrentFindError(error);
+  return !error;
+}
+
 async function searchPagedDocuments(scope: "current" | "open", showPanel: boolean, recordHistory: boolean, navigate: boolean, direction: FindDirection = "none") {
   const documents = scope === "open" ? [...state.documents] : [activeDocument()];
   const query = $<HTMLInputElement>("findInput").value;
-  if (!query) return;
-  const patternError = currentSearchPatternError(query); setCurrentFindError(patternError); if (patternError) return;
+  if (!query || !validatePagedSearchPattern(query)) return;
   if (scope === "current" && $<HTMLInputElement>("searchSelectionInput").checked) {
     setCurrentFindError("按需文档当前不支持跨页选区查找；取消“仅选区”后执行全文查找"); return;
   }
@@ -10925,6 +10931,9 @@ function cancelScheduledCurrentFind() {
 function scheduleCurrentFind() {
   syncCurrentFindControls();
   window.clearTimeout(currentFindTimer);
+  // A pending paged search can finish and navigate during the debounce delay.
+  if (state.workspaceSearchStatus === "searching" && hasCurrentSearchResults()
+    && !validatePagedSearchPattern($<HTMLInputElement>("findInput").value)) return;
   currentFindTimer = window.setTimeout(() => {
     if ($("currentFindDock").classList.contains("hidden")) return;
     if (!(($("currentFindInput") as HTMLInputElement).value)) {
